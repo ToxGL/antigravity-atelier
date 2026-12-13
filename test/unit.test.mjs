@@ -26,6 +26,7 @@ import {
 } from '../src/config/store.mjs';
 import {
   AGENT_LIFECYCLE_SELECTORS,
+  BROWSER_HOLE_SELECTORS,
   HOST_SELECTORS,
   REQUIRED_SELECTOR_KEYS,
   getSelectorTiers,
@@ -35,6 +36,9 @@ import {
   findNativeEffortPanel,
   activateNativeEffortOption,
   detectAgentDomState,
+  hasActiveBrowserHoleFlag,
+  collectBrowserHoleRects,
+  buildRoundedRectPath,
 } from '../src/compat/selectors.mjs';
 import {
   parseInstallArgs,
@@ -3276,4 +3280,126 @@ test('kyoto & crossfade v6: Kyoto Rain warm-dark palette/tokens/shader, sound po
       `FRAG_KYOTO loop initializer "${m[1].trim()}" must use loopZero()-guarded start variable to avoid D3D11 FXC unrolling`
     );
   }
+});
+
+/* -------------------------------------------------------------------------- */
+/* 12. Built-In Electron Browser Hole Cutout Compatibility                    */
+/* -------------------------------------------------------------------------- */
+
+test('browser hole compatibility: geometry collection, deduplication, rounded SVG paths, CSS rules, and lossless teardown', async () => {
+  assert.ok(Array.isArray(BROWSER_HOLE_SELECTORS.holeLeaf) && BROWSER_HOLE_SELECTORS.holeLeaf.length >= 3);
+
+  // 1. Sharp and rounded SVG path generation (clockwise, clamped radii)
+  assert.equal(
+    buildRoundedRectPath({ x: 996, y: 86, width: 1556, height: 1306 }),
+    'M996 86H2552V1392H996Z'
+  );
+  const roundedRight = buildRoundedRectPath({
+    x: 996,
+    y: 86,
+    width: 1556,
+    height: 1306,
+    tl: 0,
+    tr: 0,
+    br: 12,
+    bl: 0,
+  });
+  assert.equal(roundedRight, 'M996 86H2552V1380A12 12 0 0 1 2540 1392H996V86Z');
+  // Radii exceeding half-dimension are safely clamped
+  const clamped = buildRoundedRectPath({ x: 0, y: 0, width: 20, height: 10, tl: 50, tr: 50, br: 50, bl: 50 });
+  assert.ok(clamped.includes('A5 5 0 0 1'), `Expected radius clamped to 5px, got ${clamped}`);
+
+  // 2. Host flag detection & deduplication of overlapping placeholder + wcv-browser-proxy
+  const makeMockEl = (opts = {}) => ({
+    isConnected: opts.isConnected !== false,
+    hidden: Boolean(opts.hidden),
+    style: opts.style || {},
+    classList: { contains: (c) => (opts.classes || []).includes(c) },
+    getAttribute: (name) => (opts.attrs && name in opts.attrs ? opts.attrs[name] : null),
+    getBoundingClientRect: () => opts.rect || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+    closest: () => null,
+    querySelector: () => null,
+  });
+
+  const placeholderEl = makeMockEl({
+    attrs: { 'data-browser-hole': 'true', 'data-testid': 'builtin-browser-placeholder' },
+    rect: { left: 996, top: 86, right: 2552, bottom: 1392, width: 1556, height: 1306 },
+  });
+  const proxyEl = makeMockEl({
+    attrs: { 'data-testid': 'wcv-browser-proxy', 'data-wcv-proxy': 'true' },
+    rect: { left: 996, top: 86, right: 2552, bottom: 1392, width: 1556, height: 1306 },
+  });
+  const hiddenPooledProxyEl = makeMockEl({
+    attrs: { 'data-testid': 'wcv-browser-proxy', 'data-wcv-proxy': 'true' },
+    rect: { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+  });
+  const secondSplitHoleEl = makeMockEl({
+    attrs: { 'data-browser-hole': 'true' },
+    rect: { left: 260, top: 86, right: 988, bottom: 700, width: 728, height: 614 },
+  });
+
+  const mockDoc = {
+    documentElement: makeMockEl({ attrs: { 'data-has-browser-hole': 'true' } }),
+    body: makeMockEl({ attrs: { 'data-has-browser-hole': 'true' } }),
+    querySelectorAll(sel) {
+      if (sel.includes('data-browser-hole')) return [placeholderEl, secondSplitHoleEl];
+      if (sel.includes('builtin-browser-placeholder')) return [placeholderEl];
+      if (sel.includes('wcv-browser-proxy') || sel.includes('data-wcv-proxy')) return [proxyEl, hiddenPooledProxyEl];
+      return [];
+    },
+  };
+
+  assert.equal(hasActiveBrowserHoleFlag(mockDoc), true);
+  const collected = collectBrowserHoleRects(mockDoc, { left: 0, top: 0, width: 2560, height: 1400 });
+  assert.equal(collected.active, true);
+  assert.equal(collected.holes.length, 2, 'Identical placeholder + proxy rects must deduplicate while preserving disjoint split holes');
+  assert.equal(collected.holes[0].x, 996);
+  assert.equal(collected.holes[0].y, 86);
+  assert.equal(collected.holes[0].width, 1556);
+  assert.equal(collected.holes[0].height, 1306);
+  assert.equal(collected.holes[1].x, 260);
+  assert.equal(collected.holes[1].width, 728);
+
+  // 3. Fallback deepest [data-has-browser-hole="true"] leaf when placeholder testids are renamed
+  const fallbackLeaf = makeMockEl({
+    attrs: { 'data-has-browser-hole': 'true' },
+    rect: { left: 1000, top: 88, right: 2500, bottom: 1380, width: 1500, height: 1292 },
+  });
+  const fallbackParent = makeMockEl({
+    attrs: { 'data-has-browser-hole': 'true' },
+    rect: { left: 1000, top: 46, right: 2500, bottom: 1380, width: 1500, height: 1334 },
+  });
+  fallbackParent.querySelector = () => fallbackLeaf;
+  const fallbackDoc = {
+    documentElement: makeMockEl({ attrs: { 'data-has-browser-hole': 'true' } }),
+    body: makeMockEl({ attrs: { 'data-has-browser-hole': 'true' } }),
+    querySelectorAll(sel) {
+      if (sel === '[data-has-browser-hole="true"]') return [fallbackParent, fallbackLeaf];
+      return [];
+    },
+  };
+  const fallbackRes = collectBrowserHoleRects(fallbackDoc, { left: 0, top: 0, width: 2560, height: 1400 });
+  assert.equal(fallbackRes.active, true);
+  assert.equal(fallbackRes.holes.length, 1);
+  assert.equal(fallbackRes.holes[0].y, 88);
+
+  // 4. Compiled bundle, CSS rules, and DESTROY_EXPRESSION contract
+  const enhancerCss = await fs.readFile(path.join(ROOT_DIR, 'src/styles/enhancer.css'), 'utf8');
+  assert.ok(
+    enhancerCss.includes('html[data-ag-atelier="1"][data-has-browser-hole="true"]') &&
+      enhancerCss.includes('--body-background: transparent !important'),
+    'enhancer.css must keep html/body transparent when a browser hole is open'
+  );
+  assert.match(
+    enhancerCss,
+    /\.at-ascii-layer\s*\{[^}]*background-color:\s*var\(--at-canvas\)/,
+    '.at-ascii-layer must carry opaque var(--at-canvas) backing outside the browser hole cutout'
+  );
+
+  const bundle = buildInjectBundle({ rootDir: ROOT_DIR, config: { asciiScene: 'milkyway' } });
+  assert.doesNotThrow(() => new vm.Script(bundle, { filename: 'atelier-bundle-browser-hole.js' }));
+  assert.ok(bundle.includes('ag-atelier-browser-hole-mask'), 'Compiled bundle must include SVG browser-hole cutout mask');
+  assert.ok(bundle.includes('syncBrowserHoleCutout'), 'Compiled bundle must include browser-hole cutout synchronizer');
+  assert.ok(DESTROY_EXPRESSION.includes('ag-atelier-browser-hole-svg'), 'DESTROY_EXPRESSION must remove browser-hole SVG mask');
+  assert.ok(DESTROY_EXPRESSION.includes('data-ag-browser-hole'), 'DESTROY_EXPRESSION must clear data-ag-browser-hole root attribute');
 });

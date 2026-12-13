@@ -36,6 +36,17 @@ export const AGENT_LIFECYCLE_SELECTORS = Object.freeze({
   ])
 });
 
+export const BROWSER_HOLE_SELECTORS = Object.freeze({
+  holeLeaf: Object.freeze([
+    '[data-browser-hole]:not([data-browser-hole="false"])',
+    '[data-testid="builtin-browser-placeholder"]',
+    '[data-testid="wcv-browser-proxy"]',
+    '[data-wcv-proxy="true"]'
+  ]),
+  holeContainer: '[data-side-panel-body], [data-main-content-body], [data-tiling-pane]',
+  resizeTriggers: '[data-split-sash], [data-testid="tiling-splitter"]'
+});
+
 export const HOST_SELECTORS = Object.freeze({
   shell: Object.freeze([
     '.agy-shell',
@@ -683,4 +694,278 @@ export function detectAgentDomState(doc) {
     hasVisibleMatch(scopes, AGENT_LIFECYCLE_SELECTORS.workingIndicator);
 
   return { busy, awaitingApproval };
+}
+
+function parseCssPx(raw) {
+  const n = Number.parseFloat(String(raw || ''));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function roundCoord(v) {
+  return Math.round(v * 100) / 100;
+}
+
+function isBrowserHoleElementVisible(el) {
+  if (!el || el.isConnected === false) return false;
+  if (el.hidden === true) return false;
+  if (readAttr(el, 'aria-hidden') === 'true') return false;
+  if (el.style) {
+    if (el.style.display === 'none' || el.style.visibility === 'hidden' || el.style.visibility === 'collapse') {
+      return false;
+    }
+    if (el.style.opacity === '0' || el.style.opacity === 0) {
+      return false;
+    }
+  }
+  if (
+    typeof globalThis.getComputedStyle === 'function' &&
+    typeof globalThis.Element === 'function' &&
+    el instanceof globalThis.Element
+  ) {
+    try {
+      const cs = globalThis.getComputedStyle(el);
+      if (cs) {
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') {
+          return false;
+        }
+        if (Number.parseFloat(cs.opacity) === 0) {
+          return false;
+        }
+      }
+    } catch {}
+  }
+  return true;
+}
+
+/**
+ * Returns true when the host Antigravity shell has flagged an active native
+ * WebContentsView browser hole on <html> or <body>.
+ *
+ * @param {Document | null | undefined} doc
+ * @returns {boolean}
+ */
+export function hasActiveBrowserHoleFlag(doc) {
+  const root = doc ?? (typeof globalThis.document !== 'undefined' ? globalThis.document : null);
+  if (!root) return false;
+  const html = root.documentElement;
+  const body = root.body;
+  return Boolean(
+    (html && (readAttr(html, 'data-has-browser-hole') === 'true' || readAttr(html, 'data-has-drawer-browser-hole') === 'true')) ||
+    (body && (readAttr(body, 'data-has-browser-hole') === 'true' || readAttr(body, 'data-has-drawer-browser-hole') === 'true'))
+  );
+}
+
+function resolveHoleCornerRadii(el, holeRect, width, height) {
+  let tl = 0;
+  let tr = 0;
+  let br = 0;
+  let bl = 0;
+
+  if (
+    typeof globalThis.getComputedStyle === 'function' &&
+    typeof globalThis.Element === 'function' &&
+    el instanceof globalThis.Element
+  ) {
+    try {
+      const cs = globalThis.getComputedStyle(el);
+      if (cs) {
+        tl = parseCssPx(cs.borderTopLeftRadius);
+        tr = parseCssPx(cs.borderTopRightRadius);
+        br = parseCssPx(cs.borderBottomRightRadius);
+        bl = parseCssPx(cs.borderBottomLeftRadius);
+      }
+      if (typeof el.closest === 'function') {
+        const card = el.closest(BROWSER_HOLE_SELECTORS.holeContainer);
+        if (card && card !== el && typeof card.getBoundingClientRect === 'function') {
+          const cardRect = card.getBoundingClientRect();
+          const cardCs = globalThis.getComputedStyle(card);
+          if (cardRect && cardCs) {
+            const touchesTop = Math.abs(holeRect.top - cardRect.top) <= 2;
+            const touchesRight = Math.abs(holeRect.right - cardRect.right) <= 2;
+            const touchesBottom = Math.abs(holeRect.bottom - cardRect.bottom) <= 2;
+            const touchesLeft = Math.abs(holeRect.left - cardRect.left) <= 2;
+            if (touchesTop && touchesLeft) tl = Math.max(tl, parseCssPx(cardCs.borderTopLeftRadius));
+            if (touchesTop && touchesRight) tr = Math.max(tr, parseCssPx(cardCs.borderTopRightRadius));
+            if (touchesBottom && touchesRight) br = Math.max(br, parseCssPx(cardCs.borderBottomRightRadius));
+            if (touchesBottom && touchesLeft) bl = Math.max(bl, parseCssPx(cardCs.borderBottomLeftRadius));
+          }
+        }
+      }
+    } catch {}
+  }
+
+  const maxR = Math.max(0, Math.min(width / 2, height / 2));
+  return {
+    tl: roundCoord(Math.min(tl, maxR)),
+    tr: roundCoord(Math.min(tr, maxR)),
+    br: roundCoord(Math.min(br, maxR)),
+    bl: roundCoord(Math.min(bl, maxR))
+  };
+}
+
+/**
+ * Collects deduplicated, layer-relative cutout rectangles (and inherited card
+ * corner radii) for every visible built-in browser hole in the host document.
+ *
+ * @param {Document | null | undefined} doc
+ * @param {{ left: number, top: number, width: number, height: number } | null | undefined} layerRect
+ * @returns {{
+ *   active: boolean,
+ *   holes: Array<{ x: number, y: number, width: number, height: number, tl: number, tr: number, br: number, bl: number }>,
+ *   elements: Element[]
+ * }}
+ */
+export function collectBrowserHoleRects(doc, layerRect) {
+  const root = doc ?? (typeof globalThis.document !== 'undefined' ? globalThis.document : null);
+  if (!root || typeof root.querySelectorAll !== 'function') {
+    return { active: false, holes: [], elements: [] };
+  }
+
+  const hasFlag = hasActiveBrowserHoleFlag(root);
+  const layerL = layerRect && Number.isFinite(layerRect.left) ? layerRect.left : 0;
+  const layerT = layerRect && Number.isFinite(layerRect.top) ? layerRect.top : 0;
+  const layerW = layerRect && Number.isFinite(layerRect.width) ? layerRect.width : 0;
+  const layerH = layerRect && Number.isFinite(layerRect.height) ? layerRect.height : 0;
+
+  if (layerW < 2 || layerH < 2) {
+    return { active: hasFlag, holes: [], elements: [] };
+  }
+
+  const candidates = [];
+  const seenNodes = new Set();
+
+  const pushQuery = (selector) => {
+    try {
+      const list = root.querySelectorAll(selector);
+      for (let i = 0; i < list.length; i += 1) {
+        const el = list[i];
+        if (!el || seenNodes.has(el)) continue;
+        seenNodes.add(el);
+        candidates.push(el);
+      }
+    } catch {}
+  };
+
+  for (let i = 0; i < BROWSER_HOLE_SELECTORS.holeLeaf.length; i += 1) {
+    pushQuery(BROWSER_HOLE_SELECTORS.holeLeaf[i]);
+  }
+
+  const holes = [];
+  const elements = [];
+
+  const appendRectForEl = (el) => {
+    if (!isBrowserHoleElementVisible(el)) return;
+    if (typeof el.getBoundingClientRect !== 'function') return;
+    let raw;
+    try {
+      raw = el.getBoundingClientRect();
+    } catch {
+      return;
+    }
+    if (!raw || raw.width < 2 || raw.height < 2) return;
+
+    const left = Math.max(0, Math.min(layerW, raw.left - layerL));
+    const top = Math.max(0, Math.min(layerH, raw.top - layerT));
+    const right = Math.max(0, Math.min(layerW, raw.right - layerL));
+    const bottom = Math.max(0, Math.min(layerH, raw.bottom - layerT));
+    const width = right - left;
+    const height = bottom - top;
+    if (width < 2 || height < 2) return;
+
+    const radii = resolveHoleCornerRadii(el, raw, width, height);
+    const nextRect = {
+      x: roundCoord(left),
+      y: roundCoord(top),
+      width: roundCoord(width),
+      height: roundCoord(height),
+      tl: radii.tl,
+      tr: radii.tr,
+      br: radii.br,
+      bl: radii.bl
+    };
+
+    elements.push(el);
+
+    // Deduplicate identical/overlapping proxy + placeholder rects while preserving rounded corners
+    for (let i = 0; i < holes.length; i += 1) {
+      const cur = holes[i];
+      const sameBox =
+        Math.abs(cur.x - nextRect.x) <= 1.5 &&
+        Math.abs(cur.y - nextRect.y) <= 1.5 &&
+        Math.abs(cur.width - nextRect.width) <= 1.5 &&
+        Math.abs(cur.height - nextRect.height) <= 1.5;
+      if (sameBox) {
+        cur.tl = Math.max(cur.tl, nextRect.tl);
+        cur.tr = Math.max(cur.tr, nextRect.tr);
+        cur.br = Math.max(cur.br, nextRect.br);
+        cur.bl = Math.max(cur.bl, nextRect.bl);
+        return;
+      }
+    }
+
+    holes.push(nextRect);
+  };
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    appendRectForEl(candidates[i]);
+  }
+
+  // Resilient fallback: if the host flagged a browser hole but renamed the placeholder testid,
+  // locate deepest [data-has-browser-hole="true"] leaf nodes inside panes (excluding shell wrappers).
+  if (hasFlag && holes.length === 0) {
+    try {
+      const flagged = root.querySelectorAll('[data-has-browser-hole="true"]');
+      for (let i = 0; i < flagged.length; i += 1) {
+        const el = flagged[i];
+        if (!el || el === root.documentElement || el === root.body) continue;
+        if (el.classList && (el.classList.contains('agy-shell') || el.classList.contains('agy-inset-shell') || el.classList.contains('agy-sheet'))) {
+          continue;
+        }
+        if (typeof el.querySelector === 'function' && el.querySelector('[data-has-browser-hole="true"]')) {
+          continue;
+        }
+        appendRectForEl(el);
+      }
+    } catch {}
+  }
+
+  return {
+    active: hasFlag || holes.length > 0,
+    holes,
+    elements
+  };
+}
+
+/**
+ * Builds a closed clockwise SVG path subpath for a rectangle with optional per-corner radii.
+ *
+ * @param {{ x: number, y: number, width: number, height: number, tl?: number, tr?: number, br?: number, bl?: number }} rect
+ * @returns {string}
+ */
+export function buildRoundedRectPath(rect) {
+  if (!rect || rect.width <= 0 || rect.height <= 0) return '';
+  const x = roundCoord(rect.x);
+  const y = roundCoord(rect.y);
+  const x2 = roundCoord(rect.x + rect.width);
+  const y2 = roundCoord(rect.y + rect.height);
+  const maxR = Math.max(0, Math.min(rect.width / 2, rect.height / 2));
+  const tl = roundCoord(Math.max(0, Math.min(rect.tl || 0, maxR)));
+  const tr = roundCoord(Math.max(0, Math.min(rect.tr || 0, maxR)));
+  const br = roundCoord(Math.max(0, Math.min(rect.br || 0, maxR)));
+  const bl = roundCoord(Math.max(0, Math.min(rect.bl || 0, maxR)));
+
+  if (tl === 0 && tr === 0 && br === 0 && bl === 0) {
+    return `M${x} ${y}H${x2}V${y2}H${x}Z`;
+  }
+
+  let d = `M${roundCoord(x + tl)} ${y}H${roundCoord(x2 - tr)}`;
+  if (tr > 0) d += `A${tr} ${tr} 0 0 1 ${x2} ${roundCoord(y + tr)}`;
+  d += `V${roundCoord(y2 - br)}`;
+  if (br > 0) d += `A${br} ${br} 0 0 1 ${roundCoord(x2 - br)} ${y2}`;
+  d += `H${roundCoord(x + bl)}`;
+  if (bl > 0) d += `A${bl} ${bl} 0 0 1 ${x} ${roundCoord(y2 - bl)}`;
+  d += `V${roundCoord(y + tl)}`;
+  if (tl > 0) d += `A${tl} ${tl} 0 0 1 ${roundCoord(x + tl)} ${y}`;
+  d += 'Z';
+  return d;
 }

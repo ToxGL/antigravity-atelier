@@ -88,7 +88,7 @@ export const DESTROY_EXPRESSION = `(() => {
       if (styleEl) styleEl.remove();
 
       const owned = document.querySelectorAll(
-        '[data-ag-atelier-owned="1"], .at-ascii-layer, .at-ascii-scrim, .at-effort-backdrop, .at-effort-section, .at-chat-rail, .at-chat-rail-toggle, .at-quick-backdrop, .at-mode-switcher, .at-settings-root, .at-zen-toast, .at-live-settings-slot'
+        '[data-ag-atelier-owned="1"], #ag-atelier-browser-hole-svg, .at-ascii-layer, .at-ascii-scrim, .at-effort-backdrop, .at-effort-section, .at-chat-rail, .at-chat-rail-toggle, .at-quick-backdrop, .at-mode-switcher, .at-settings-root, .at-zen-toast, .at-live-settings-slot'
       );
       for (let i = 0; i < owned.length; i += 1) {
         owned[i].remove();
@@ -151,6 +151,7 @@ export const DESTROY_EXPRESSION = `(() => {
         root.removeAttribute('data-ag-platform');
         root.removeAttribute('data-ag-zen');
         root.removeAttribute('data-ag-agent-busy');
+        root.removeAttribute('data-ag-browser-hole');
         if (root.style && typeof root.style.removeProperty === 'function') {
           root.style.removeProperty('--at-msg-box-opacity');
         }
@@ -492,12 +493,16 @@ ${compiledModules}
   const { sanitizeConfig, mergeConfig } = __mod_schema;
   const {
     HOST_SELECTORS,
+    BROWSER_HOLE_SELECTORS,
     queryHost,
     queryHostAll,
     findNativeEffortPanel,
     inspectNativeEffortOptions,
     activateNativeEffortOption,
-    detectAgentDomState
+    detectAgentDomState,
+    hasActiveBrowserHoleFlag,
+    collectBrowserHoleRects,
+    buildRoundedRectPath
   } = __mod_selectors;
   const { createLogoMark } = __mod_icons;
   const { createSoundEngine } = __mod_soundEngine;
@@ -541,6 +546,29 @@ ${compiledModules}
   let asciiLayerEl = null;
   let asciiScrimEl = null;
 
+  const HOLE_SVG_NS = 'http://www.w3.org/2000/svg';
+  const HOLE_MASK_SVG_ID = 'ag-atelier-browser-hole-svg';
+  const HOLE_MASK_ID = 'ag-atelier-browser-hole-mask';
+  const SUPPORTS_SVG_MASK = Boolean(
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    (CSS.supports('mask-image', 'url(#x)') || CSS.supports('-webkit-mask-image', 'url(#x)'))
+  );
+  let holeMaskSvgEl = null;
+  let holeMaskEl = null;
+  let holeMaskBgRectEl = null;
+  let holeMaskCutoutPathEl = null;
+  let holeAttrObserver = null;
+  let holeBodyObserved = false;
+  let holeResizeObserver = null;
+  const observedHoleEls = new Set();
+  let lastHoleSignature = '';
+  let lastHoleActive = false;
+  let lastHoleCount = 0;
+  let holeTrackRafId = 0;
+  let holeTrackUntil = 0;
+  let holePointerDragging = false;
+
   let settingsPopoverController = null;
   let cachedSettingsRootEl = null;
   let injectedTopbarEl = null;
@@ -572,7 +600,7 @@ ${compiledModules}
   const CONVERSATION_NAV_SELECTOR =
     '[data-testid="conversation-row-sidebar"], [data-testid="conversation-item"], [data-testid="sidebar-conversation-item"], [data-testid="new-conversation-button"], [data-testid="new-chat-button"], [data-testid="project-header"], [data-testid="plugins-button"], [data-testid="automations-button"], a[href^="/c/"], a[href="/"], a[href^="/?project="], a[href^="/customizations"], a[href^="/settings"]';
   const ATELIER_OWNED_SELECTOR =
-    '[data-ag-atelier-owned="1"], .at-popover, .at-settings-root, .at-effort-section, .at-ascii-layer, .at-ascii-scrim, .at-effort-backdrop, .at-zen-toast, .at-live-settings-slot';
+    '[data-ag-atelier-owned="1"], #ag-atelier-browser-hole-svg, .at-popover, .at-settings-root, .at-effort-section, .at-ascii-layer, .at-ascii-scrim, .at-effort-backdrop, .at-zen-toast, .at-live-settings-slot';
   const MODEL_PANEL_HINT_SELECTOR =
     '[data-testid="model-selector-panel"], [data-testid="model-picker-panel"], [role="listbox"][data-model-panel], [data-radix-popper-content-wrapper], [data-testid="model-selector-trigger"], [data-testid="model-picker-trigger"], [data-testid="model-selector-effort-group"], [data-testid="effort-group-row"], [data-effort-group]';
 
@@ -725,11 +753,26 @@ ${compiledModules}
   }
 
   function ensureAsciiBackdrop(pass) {
+    const resolvedShell = pass ? pass.host('shell') : queryHost(document, 'shell');
     if (asciiLayerEl && asciiLayerEl.isConnected && asciiScrimEl && asciiScrimEl.isConnected) {
+      // Promote backdrop into .agy-shell once React mounts it (preserves WebGL2 context)
+      if (resolvedShell && asciiLayerEl.parentElement !== resolvedShell) {
+        if (resolvedShell.firstChild) {
+          resolvedShell.insertBefore(asciiScrimEl, resolvedShell.firstChild);
+          resolvedShell.insertBefore(asciiLayerEl, asciiScrimEl);
+        } else {
+          resolvedShell.appendChild(asciiLayerEl);
+          resolvedShell.appendChild(asciiScrimEl);
+        }
+        lastHoleSignature = '';
+        if (asciiController && typeof asciiController.refresh === 'function') {
+          asciiController.refresh();
+        }
+      }
       return;
     }
 
-    const hostShell = (pass ? pass.host('shell') : queryHost(document, 'shell')) || document.body;
+    const hostShell = resolvedShell || document.body;
     if (!hostShell) return;
 
     syncSoundController();
@@ -763,12 +806,366 @@ ${compiledModules}
       hostShell.appendChild(asciiScrimEl);
     }
 
+    lastHoleSignature = '';
     asciiController = createAsciiBackground({
       container: asciiLayerEl,
       scene: currentConfig.asciiScene,
       opacity: currentConfig.asciiOpacity,
       reducedMotion: currentConfig.reducedMotion
     });
+  }
+
+  function ensureBrowserHoleMaskSvg() {
+    if (
+      holeMaskSvgEl &&
+      holeMaskSvgEl.isConnected &&
+      holeMaskEl &&
+      holeMaskBgRectEl &&
+      holeMaskCutoutPathEl
+    ) {
+      return true;
+    }
+    const parent = document.body || document.documentElement;
+    if (!parent || typeof document.createElementNS !== 'function') {
+      return false;
+    }
+
+    const existing = document.getElementById(HOLE_MASK_SVG_ID);
+    if (existing && existing !== holeMaskSvgEl) {
+      existing.remove();
+    }
+
+    const svg = document.createElementNS(HOLE_SVG_NS, 'svg');
+    svg.id = HOLE_MASK_SVG_ID;
+    svg.setAttribute('width', '0');
+    svg.setAttribute('height', '0');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('data-ag-atelier-owned', '1');
+    svg.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;overflow:hidden;';
+
+    const defs = document.createElementNS(HOLE_SVG_NS, 'defs');
+    const mask = document.createElementNS(HOLE_SVG_NS, 'mask');
+    mask.id = HOLE_MASK_ID;
+    mask.setAttribute('maskUnits', 'userSpaceOnUse');
+    mask.setAttribute('maskContentUnits', 'userSpaceOnUse');
+    mask.setAttribute('mask-type', 'luminance');
+
+    const bgRect = document.createElementNS(HOLE_SVG_NS, 'rect');
+    bgRect.setAttribute('fill', 'white');
+
+    const cutoutPath = document.createElementNS(HOLE_SVG_NS, 'path');
+    cutoutPath.setAttribute('fill', 'black');
+
+    mask.appendChild(bgRect);
+    mask.appendChild(cutoutPath);
+    defs.appendChild(mask);
+    svg.appendChild(defs);
+    parent.appendChild(svg);
+
+    holeMaskSvgEl = svg;
+    holeMaskEl = mask;
+    holeMaskBgRectEl = bgRect;
+    holeMaskCutoutPathEl = cutoutPath;
+    return true;
+  }
+
+  function clearMaskStylesFromNode(el) {
+    if (!el || !el.style) return;
+    el.style.removeProperty('mask-image');
+    el.style.removeProperty('-webkit-mask-image');
+    el.style.removeProperty('clip-path');
+  }
+
+  function syncHoleResizeTargets(targetEls) {
+    if (typeof ResizeObserver !== 'function') return;
+    if (!targetEls || targetEls.length === 0) {
+      if (holeResizeObserver && observedHoleEls.size > 0) {
+        holeResizeObserver.disconnect();
+        observedHoleEls.clear();
+      }
+      return;
+    }
+
+    if (!holeResizeObserver) {
+      holeResizeObserver = new ResizeObserver(() => {
+        if (destroyed || zenHidden) return;
+        syncBrowserHoleCutout();
+      });
+    }
+
+    const nextSet = new Set(targetEls);
+    if (asciiLayerEl && asciiLayerEl.isConnected) {
+      nextSet.add(asciiLayerEl);
+    }
+
+    for (const prev of [...observedHoleEls]) {
+      if (!nextSet.has(prev) || !prev.isConnected) {
+        try { holeResizeObserver.unobserve(prev); } catch {}
+        observedHoleEls.delete(prev);
+      }
+    }
+    for (const next of nextSet) {
+      if (!observedHoleEls.has(next) && next.isConnected) {
+        try {
+          holeResizeObserver.observe(next);
+          observedHoleEls.add(next);
+        } catch {}
+      }
+    }
+  }
+
+  function stopHoleTrackingLoop() {
+    if (holeTrackRafId) {
+      window.cancelAnimationFrame(holeTrackRafId);
+      holeTrackRafId = 0;
+    }
+    holeTrackUntil = 0;
+  }
+
+  function clearBrowserHoleCutout() {
+    lastHoleSignature = '';
+    lastHoleActive = false;
+    lastHoleCount = 0;
+    clearMaskStylesFromNode(asciiLayerEl);
+    clearMaskStylesFromNode(asciiScrimEl);
+    syncHoleResizeTargets([]);
+    stopHoleTrackingLoop();
+    const root = document.documentElement;
+    if (root && root.hasAttribute('data-ag-browser-hole')) {
+      root.removeAttribute('data-ag-browser-hole');
+    }
+  }
+
+  function syncBrowserHoleCutout() {
+    if (destroyed || zenHidden) {
+      clearBrowserHoleCutout();
+      return;
+    }
+
+    const root = document.documentElement;
+    const layerRect =
+      asciiLayerEl && asciiLayerEl.isConnected && typeof asciiLayerEl.getBoundingClientRect === 'function'
+        ? asciiLayerEl.getBoundingClientRect()
+        : { left: 0, top: 0, width: window.innerWidth || 0, height: window.innerHeight || 0 };
+
+    const result = collectBrowserHoleRects(document, layerRect);
+    const active = Boolean(result.active);
+    const holes = result.holes;
+    lastHoleActive = active;
+    lastHoleCount = holes.length;
+
+    if (root) {
+      if (active) {
+        if (root.getAttribute('data-ag-browser-hole') !== '1') {
+          root.setAttribute('data-ag-browser-hole', '1');
+        }
+      } else if (root.hasAttribute('data-ag-browser-hole')) {
+        root.removeAttribute('data-ag-browser-hole');
+      }
+    }
+
+    if (holes.length === 0 || !asciiLayerEl || !asciiLayerEl.isConnected) {
+      if (lastHoleSignature !== '') {
+        lastHoleSignature = '';
+        clearMaskStylesFromNode(asciiLayerEl);
+        clearMaskStylesFromNode(asciiScrimEl);
+      }
+      syncHoleResizeTargets([]);
+      return;
+    }
+
+    syncHoleResizeTargets(result.elements);
+
+    const w = Math.max(1, Math.round(layerRect.width * 100) / 100);
+    const h = Math.max(1, Math.round(layerRect.height * 100) / 100);
+    const cutoutParts = [];
+    for (let i = 0; i < holes.length; i += 1) {
+      const part = buildRoundedRectPath(holes[i]);
+      if (part) cutoutParts.push(part);
+    }
+    const cutoutPathD = cutoutParts.join(' ');
+    if (!cutoutPathD) return;
+
+    const sig = w + 'x' + h + '|' + cutoutPathD;
+    const maskRef = 'url(#' + HOLE_MASK_ID + ')';
+    const needsApply =
+      sig !== lastHoleSignature ||
+      (SUPPORTS_SVG_MASK
+        ? !holeMaskSvgEl ||
+          !holeMaskSvgEl.isConnected ||
+          asciiLayerEl.style.maskImage !== maskRef ||
+          (asciiScrimEl && asciiScrimEl.isConnected && asciiScrimEl.style.maskImage !== maskRef)
+        : !asciiLayerEl.style.clipPath);
+
+    if (!needsApply) return;
+    lastHoleSignature = sig;
+
+    if (SUPPORTS_SVG_MASK && ensureBrowserHoleMaskSvg()) {
+      holeMaskEl.setAttribute('x', '0');
+      holeMaskEl.setAttribute('y', '0');
+      holeMaskEl.setAttribute('width', String(w));
+      holeMaskEl.setAttribute('height', String(h));
+      // Extend outer reveal rect by 2px past edges to avoid subpixel hairline seams
+      holeMaskBgRectEl.setAttribute('x', '-2');
+      holeMaskBgRectEl.setAttribute('y', '-2');
+      holeMaskBgRectEl.setAttribute('width', String(w + 4));
+      holeMaskBgRectEl.setAttribute('height', String(h + 4));
+      holeMaskCutoutPathEl.setAttribute('d', cutoutPathD);
+
+      asciiLayerEl.style.removeProperty('clip-path');
+      asciiLayerEl.style.webkitMaskImage = maskRef;
+      asciiLayerEl.style.maskImage = maskRef;
+
+      if (asciiScrimEl && asciiScrimEl.isConnected) {
+        asciiScrimEl.style.removeProperty('clip-path');
+        asciiScrimEl.style.webkitMaskImage = maskRef;
+        asciiScrimEl.style.maskImage = maskRef;
+      }
+      return;
+    }
+
+    // Fallback when SVG mask-image is unavailable
+    const fallbackClip = "path(evenodd, 'M0 0H" + w + "V" + h + "H0Z " + cutoutPathD + "')";
+    asciiLayerEl.style.removeProperty('mask-image');
+    asciiLayerEl.style.removeProperty('-webkit-mask-image');
+    asciiLayerEl.style.clipPath = fallbackClip;
+    if (asciiScrimEl && asciiScrimEl.isConnected) {
+      asciiScrimEl.style.removeProperty('mask-image');
+      asciiScrimEl.style.removeProperty('-webkit-mask-image');
+      asciiScrimEl.style.clipPath = fallbackClip;
+    }
+  }
+
+  function startHoleTrackingBurst(durationMs) {
+    if (destroyed || zenHidden) return;
+    const now = nowPerfMs();
+    if (durationMs > 0) {
+      holeTrackUntil = Math.max(holeTrackUntil, now + durationMs);
+    }
+    if (holeTrackRafId) return;
+
+    const tick = () => {
+      holeTrackRafId = 0;
+      if (destroyed || zenHidden) return;
+      syncBrowserHoleCutout();
+      if (holePointerDragging || nowPerfMs() < holeTrackUntil) {
+        holeTrackRafId = window.requestAnimationFrame(tick);
+      }
+    };
+    holeTrackRafId = window.requestAnimationFrame(tick);
+  }
+
+  function handleBrowserHoleResize() {
+    if (destroyed || zenHidden) return;
+    if (lastHoleActive || hasActiveBrowserHoleFlag(document)) {
+      syncBrowserHoleCutout();
+      startHoleTrackingBurst(220);
+    }
+  }
+
+  function handleBrowserHolePointerUp() {
+    if (!holePointerDragging) return;
+    holePointerDragging = false;
+    window.removeEventListener('pointerup', handleBrowserHolePointerUp, true);
+    window.removeEventListener('pointercancel', handleBrowserHolePointerUp, true);
+    window.removeEventListener('blur', handleBrowserHolePointerUp);
+    if (!destroyed && !zenHidden) {
+      syncBrowserHoleCutout();
+      startHoleTrackingBurst(160);
+    }
+  }
+
+  function handleBrowserHolePointerDown(ev) {
+    if (destroyed || zenHidden) return;
+    if (!lastHoleActive && !hasActiveBrowserHoleFlag(document)) return;
+    const target = ev && ev.target;
+    if (!target || target.nodeType !== 1 || typeof target.closest !== 'function') return;
+    const triggerSel = BROWSER_HOLE_SELECTORS && BROWSER_HOLE_SELECTORS.resizeTriggers;
+    if (triggerSel && target.closest(triggerSel)) {
+      holePointerDragging = true;
+      window.addEventListener('pointerup', handleBrowserHolePointerUp, true);
+      window.addEventListener('pointercancel', handleBrowserHolePointerUp, true);
+      window.addEventListener('blur', handleBrowserHolePointerUp);
+      startHoleTrackingBurst(0);
+    }
+  }
+
+  function handleBrowserHoleTransition(ev) {
+    if (destroyed || zenHidden) return;
+    if (!lastHoleActive && !hasActiveBrowserHoleFlag(document)) return;
+    if (ev && ev.type === 'transitionrun') {
+      startHoleTrackingBurst(650);
+    } else {
+      syncBrowserHoleCutout();
+    }
+  }
+
+  function installBrowserHoleTrackers() {
+    window.addEventListener('resize', handleBrowserHoleResize);
+    document.addEventListener('pointerdown', handleBrowserHolePointerDown, true);
+    document.addEventListener('transitionrun', handleBrowserHoleTransition, true);
+    document.addEventListener('transitionend', handleBrowserHoleTransition, true);
+
+    if (typeof MutationObserver === 'function' && !holeAttrObserver) {
+      holeAttrObserver = new MutationObserver(() => {
+        if (destroyed || zenHidden) return;
+        syncBrowserHoleCutout();
+        if (lastHoleActive || hasActiveBrowserHoleFlag(document)) {
+          startHoleTrackingBurst(650);
+        }
+      });
+      const attrOpts = {
+        attributes: true,
+        attributeFilter: ['data-has-browser-hole', 'data-has-drawer-browser-hole']
+      };
+      if (document.documentElement) {
+        holeAttrObserver.observe(document.documentElement, attrOpts);
+      }
+      if (document.body) {
+        holeAttrObserver.observe(document.body, attrOpts);
+        holeBodyObserved = true;
+      }
+    }
+  }
+
+  function ensureHoleBodyObserved() {
+    if (!holeBodyObserved && holeAttrObserver && document.body) {
+      holeAttrObserver.observe(document.body, {
+        attributes: true,
+        attributeFilter: ['data-has-browser-hole', 'data-has-drawer-browser-hole']
+      });
+      holeBodyObserved = true;
+    }
+  }
+
+  function teardownBrowserHoleTrackers() {
+    holePointerDragging = false;
+    stopHoleTrackingLoop();
+    window.removeEventListener('resize', handleBrowserHoleResize);
+    window.removeEventListener('pointerup', handleBrowserHolePointerUp, true);
+    window.removeEventListener('pointercancel', handleBrowserHolePointerUp, true);
+    window.removeEventListener('blur', handleBrowserHolePointerUp);
+    document.removeEventListener('pointerdown', handleBrowserHolePointerDown, true);
+    document.removeEventListener('transitionrun', handleBrowserHoleTransition, true);
+    document.removeEventListener('transitionend', handleBrowserHoleTransition, true);
+    if (holeAttrObserver) {
+      holeAttrObserver.disconnect();
+      holeAttrObserver = null;
+    }
+    holeBodyObserved = false;
+    if (holeResizeObserver) {
+      holeResizeObserver.disconnect();
+      holeResizeObserver = null;
+    }
+    observedHoleEls.clear();
+    clearBrowserHoleCutout();
+    if (holeMaskSvgEl) {
+      holeMaskSvgEl.remove();
+      holeMaskSvgEl = null;
+    }
+    holeMaskEl = null;
+    holeMaskBgRectEl = null;
+    holeMaskCutoutPathEl = null;
   }
 
   function mountSlotIntoTarget(slotEl, paneToolbar, legacyTitleBar) {
@@ -1255,6 +1652,7 @@ ${compiledModules}
       if (effortSliderController) {
         teardownEffortSlider(false);
       }
+      clearBrowserHoleCutout();
       hideNodeForZen(asciiLayerEl);
       hideNodeForZen(asciiScrimEl);
       hideNodeForZen(injectedTopbarEl);
@@ -1684,7 +2082,9 @@ ${compiledModules}
       return;
     }
     const pass = createPassCache();
+    ensureHoleBodyObserved();
     ensureAsciiBackdrop(pass);
+    syncBrowserHoleCutout();
     ensureHeaderControls(pass);
     reconcileModelSelectorPanel();
     syncTriggerEffortTheme(undefined, pass);
@@ -1878,6 +2278,10 @@ ${compiledModules}
       zenHidden,
       agentBusy,
       awaitingApproval: agentAwaitingApproval,
+      browserHole: {
+        active: lastHoleActive,
+        count: lastHoleCount
+      },
       selectors,
       webgl:
         asciiController && typeof asciiController.getDebugInfo === 'function'
@@ -1935,6 +2339,7 @@ ${compiledModules}
     }
 
     teardownNativeChimeSuppressor();
+    teardownBrowserHoleTrackers();
     teardownEffortSlider(false);
 
     if (soundController) {
@@ -2006,6 +2411,7 @@ ${compiledModules}
       root.removeAttribute('data-ag-platform');
       root.removeAttribute('data-ag-zen');
       root.removeAttribute('data-ag-agent-busy');
+      root.removeAttribute('data-ag-browser-hole');
       if (root.style && typeof root.style.removeProperty === 'function') {
         root.style.removeProperty('--at-msg-box-opacity');
       }
@@ -2123,6 +2529,7 @@ ${compiledModules}
   }
 
   installNativeChimeSuppressor();
+  installBrowserHoleTrackers();
   document.addEventListener('pointerdown', handleAudioGestureUnlock, true);
   document.addEventListener('keydown', handleAtelierShortcutKeydown, true);
   document.addEventListener('keydown', handleAudioKeydown, true);
@@ -2150,15 +2557,29 @@ ${compiledModules}
       if (destroyed) return;
       let hasRelevant = false;
       let isUrgent = false;
+      let hasBrowserHoleChange = false;
       for (let i = 0; i < mutations.length; i += 1) {
         const mutation = mutations[i];
         if (isMutationPurelyAtelierOwned(mutation)) {
           continue;
         }
         hasRelevant = true;
+        if (
+          mutation.type === 'attributes' &&
+          (mutation.attributeName === 'data-has-browser-hole' ||
+            mutation.attributeName === 'data-has-drawer-browser-hole' ||
+            mutation.attributeName === 'data-browser-hole')
+        ) {
+          hasBrowserHoleChange = true;
+        }
         if (isModelPanelMutation(mutation)) {
           isUrgent = true;
-          break;
+        }
+      }
+      if (hasBrowserHoleChange && !zenHidden) {
+        syncBrowserHoleCutout();
+        if (lastHoleActive || hasActiveBrowserHoleFlag(document)) {
+          startHoleTrackingBurst(650);
         }
       }
       if (hasRelevant) {
@@ -2184,6 +2605,9 @@ ${compiledModules}
           'aria-selected',
           'data-state',
           'data-open',
+          'data-has-browser-hole',
+          'data-has-drawer-browser-hole',
+          'data-browser-hole',
           'disabled'
         ]
       });

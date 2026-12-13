@@ -199,6 +199,58 @@ html[data-ag-atelier="1"][data-ag-scene="dragon"] {
   padding: 0 !important;
 }
 
+/* Built-in Electron WebContentsView browser-hole compatibility:
+   Antigravity renders its built-in browser behind the renderer window through a
+   transparent cutout ("browser hole"). Keep html/body/shell and the active hole
+   strictly transparent while .at-ascii-layer masks out the exact hole rect(s). */
+html[data-ag-atelier="1"][data-has-browser-hole="true"],
+html[data-ag-atelier="1"][data-has-drawer-browser-hole="true"],
+html[data-ag-atelier="1"][data-ag-browser-hole="1"],
+html[data-ag-atelier="1"]:has(> body[data-has-browser-hole="true"]),
+html[data-ag-atelier="1"]:has(> body[data-has-drawer-browser-hole="true"]),
+[data-ag-atelier="1"] body[data-has-browser-hole="true"],
+[data-ag-atelier="1"] body[data-has-drawer-browser-hole="true"],
+html[data-ag-atelier="1"][data-ag-browser-hole="1"] body,
+html[data-ag-atelier="1"][data-ag-browser-hole="1"] .agy-shell,
+html[data-ag-atelier="1"][data-has-browser-hole="true"] .agy-shell,
+html[data-ag-atelier="1"]:has(> body[data-has-browser-hole="true"]) .agy-shell,
+html[data-ag-atelier="1"]:has(> body[data-has-drawer-browser-hole="true"]) .agy-shell {
+  background-color: transparent !important;
+  background-image: none !important;
+  --body-background: transparent !important;
+}
+
+/* Keep non-browser panes (chat/editor) transparent over the masked .at-ascii-layer
+   so the 3D ASCII world stays alive beside the open built-in browser. */
+[data-ag-atelier="1"] body[data-has-browser-hole="true"] .agy-sheet [data-pane-id]:not([data-has-browser-hole="true"]),
+[data-ag-atelier="1"] body[data-has-browser-hole="true"] .agy-sheet [data-tiling-pane]:not([data-has-browser-hole="true"]),
+[data-ag-atelier="1"] body[data-has-browser-hole="true"] .agy-sheet .browser-hole-opaque:not([data-has-browser-hole="true"]),
+[data-ag-atelier="1"] body[data-has-browser-hole="true"] .agy-sheet [data-main-content-body]:not([data-has-browser-hole="true"]) {
+  background-color: transparent !important;
+  background-image: none !important;
+}
+
+/* Never paint any backdrop, tint, or blur over the native WebContentsView cutout */
+[data-ag-atelier="1"] [data-browser-hole]:not([data-browser-hole="false"]),
+[data-ag-atelier="1"] [data-testid="builtin-browser-placeholder"],
+[data-ag-atelier="1"] [data-testid="wcv-browser-proxy"],
+[data-ag-atelier="1"] [data-wcv-proxy="true"],
+[data-ag-atelier="1"] [data-testid="builtin-browser-pane"][data-has-browser-hole="true"],
+[data-ag-atelier="1"] [data-testid="builtin-browser-pane"] > [data-has-browser-hole="true"] {
+  background-color: transparent !important;
+  background-image: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* Integrated frosted chrome for the built-in browser URL bar directly above the hole */
+[data-ag-atelier="1"] [data-testid="builtin-browser-pane"] > :first-child:not([data-has-browser-hole="true"]):not([data-browser-hole]) {
+  background: var(--at-glass-sheen), var(--at-glass-tint-chrome) !important;
+  -webkit-backdrop-filter: var(--at-glass-filter-chrome);
+  backdrop-filter: var(--at-glass-filter-chrome);
+  border-bottom-color: var(--at-hairline-subtle) !important;
+}
+
 /* Dense opaque frosted glass on stacked Base-UI / Radix popovers & submenus (View Usage, Thinking effort, Model) so underlying text NEVER bleeds through */
 [data-ag-atelier="1"] [role="menu"],
 [data-ag-atelier="1"] [role="listbox"],
@@ -677,6 +729,7 @@ html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([d
   pointer-events: none;
   overflow: hidden;
   contain: strict;
+  background-color: var(--at-canvas);
 }
 
 [data-ag-atelier="1"] .at-ascii-canvas {
@@ -2897,7 +2950,7 @@ html[data-ag-zen="1"] .at-effort-backdrop {
   display: none !important;
 }
 
-html[data-ag-atelier="1"][data-ag-zen="1"] .agy-shell.flex-col {
+html[data-ag-atelier="1"][data-ag-zen="1"]:not([data-has-browser-hole="true"]):not([data-has-drawer-browser-hole="true"]) .agy-shell.flex-col {
   background: var(--at-canvas) !important;
 }
 

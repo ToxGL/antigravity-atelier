@@ -93,7 +93,7 @@ Built on pure Node.js ESM (`>= 22.0.0`) with **zero external npm dependencies**,
 **1.** Clone or download this repository:
 
 ```sh
-git clone https://github.com/GL1NoMe5/antigravity-atelier.git
+git clone https://github.com/ToxGL/antigravity-atelier.git
 cd antigravity-atelier
 ```
 

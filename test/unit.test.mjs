@@ -27,6 +27,7 @@ import {
 import {
   AGENT_LIFECYCLE_SELECTORS,
   BROWSER_HOLE_SELECTORS,
+  PDF_VIEWER_SELECTORS,
   HOST_SELECTORS,
   REQUIRED_SELECTOR_KEYS,
   getSelectorTiers,
@@ -36,6 +37,7 @@ import {
   findNativeEffortPanel,
   activateNativeEffortOption,
   detectAgentDomState,
+  findVisiblePdfViewer,
   hasActiveBrowserHoleFlag,
   collectBrowserHoleRects,
   buildRoundedRectPath,
@@ -3402,4 +3404,87 @@ test('browser hole compatibility: geometry collection, deduplication, rounded SV
   assert.ok(bundle.includes('syncBrowserHoleCutout'), 'Compiled bundle must include browser-hole cutout synchronizer');
   assert.ok(DESTROY_EXPRESSION.includes('ag-atelier-browser-hole-svg'), 'DESTROY_EXPRESSION must remove browser-hole SVG mask');
   assert.ok(DESTROY_EXPRESSION.includes('data-ag-browser-hole'), 'DESTROY_EXPRESSION must clear data-ag-browser-hole root attribute');
+});
+
+/* -------------------------------------------------------------------------- */
+/* 13. PDF Freeze Prevention & Latest Antigravity App Alignment               */
+/* -------------------------------------------------------------------------- */
+
+test('pdf safety & app alignment: target filtering, PDF viewer isolation, updated selectors, and static GPU hold', async () => {
+  // 1. isEligiblePageTarget rejects blank/browser/plugin/PDF targets while keeping Antigravity app pages
+  assert.equal(isEligiblePageTarget({ type: 'page', url: 'http://127.0.0.1:58126/c/abc?project=p1' }), true);
+  assert.equal(isEligiblePageTarget({ type: 'page', url: 'http://localhost:4173/' }), true);
+  assert.equal(isEligiblePageTarget({ type: 'page', url: 'file:///C:/app/index.html' }), true);
+
+  assert.equal(isEligiblePageTarget({ type: 'page', url: '' }), false, 'Empty-URL pre-warmed WebContentsView must be rejected');
+  assert.equal(isEligiblePageTarget({ type: 'page', url: '   ' }), false);
+  assert.equal(isEligiblePageTarget({ type: 'page', url: 'https://www.gamespot.com/articles/foo' }), false);
+  assert.equal(isEligiblePageTarget({ type: 'page', url: 'plugin://swarm--swarm_board-58151/' }), false);
+  assert.equal(isEligiblePageTarget({ type: 'page', url: 'file:///C:/Users/demo/paper.pdf' }), false, 'Local PDF file target must be rejected');
+  assert.equal(isEligiblePageTarget({ type: 'page', url: 'http://127.0.0.1:58126/docs/spec.PDF' }), false, 'Loopback PDF URL must be rejected');
+  assert.equal(isEligiblePageTarget({ type: 'page', url: 'http://127.0.0.1:58126/workers/pdf.worker.mjs' }), false);
+
+  // 2. Updated Antigravity host selectors cover [data-main-content-body], .agy-composer-footer, and sidebar row title
+  assert.equal(HOST_SELECTORS.mainContentBody[0], '[data-main-content-body]');
+  assert.equal(HOST_SELECTORS.composerFooter[0], '.agy-composer-footer');
+  assert.ok(HOST_SELECTORS.conversationTitle.includes('[data-testid="conversation-row-sidebar"] span.truncate'));
+  assert.ok(PDF_VIEWER_SELECTORS.root.includes('.pdf-sdk-root'));
+
+  // 3. findVisiblePdfViewer detects visible .pdf-sdk-root and ignores hidden/zero-size nodes
+  const visiblePdfEl = {
+    isConnected: true,
+    hidden: false,
+    style: {},
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 800, height: 900, left: 400, top: 46, right: 1200, bottom: 946 }),
+  };
+  const hiddenPdfEl = {
+    isConnected: true,
+    hidden: false,
+    style: { display: 'none' },
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 }),
+  };
+  const pdfDoc = {
+    querySelectorAll(sel) {
+      if (sel.includes('.pdf-sdk-root')) return [hiddenPdfEl, visiblePdfEl];
+      return [];
+    },
+    querySelector: () => null,
+  };
+  assert.equal(findVisiblePdfViewer(pdfDoc), visiblePdfEl);
+  // detectAgentDomState must NOT fall back to scanning an entire PDF document when no conversation scope exists
+  assert.deepEqual(detectAgentDomState(pdfDoc), { busy: false, awaitingApproval: false });
+
+  // 4. findNativeEffortPanel ignores [role="menu"] / [role="listbox"] inside .pdf-sdk-root
+  const pdfMenu = {
+    isConnected: true,
+    hidden: false,
+    style: {},
+    textContent: 'Low Medium High',
+    getAttribute: () => null,
+    closest: (sel) => (sel.includes('.pdf-sdk-root') ? visiblePdfEl : null),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  assert.equal(findNativeEffortPanel({ querySelectorAll: () => [pdfMenu] }), null);
+
+  // 5. Stylesheet & bundle invariants for PDF isolation, scoped scrollbars, and static WebGL hold
+  const enhancerCss = await fs.readFile(path.join(ROOT_DIR, 'src/styles/enhancer.css'), 'utf8');
+  assert.equal(
+    /\[data-ag-atelier="1"\]\s+::-webkit-scrollbar\s*\{/.test(enhancerCss),
+    false,
+    'Unscoped ::-webkit-scrollbar rule must not clobber Antigravity .overlay-scrollbars or .pdf-sdk-root'
+  );
+  assert.ok(enhancerCss.includes('scrollbar-color: var(--at-scrollbar-thumb) transparent'));
+  assert.ok(enhancerCss.includes('html[data-ag-atelier="1"][data-ag-pdf-active="1"]'));
+  assert.ok(enhancerCss.includes(':not(.pdf-sdk-root *)'));
+  assert.ok(enhancerCss.includes(':not([data-testid="subagent-tab-composer"] *)'));
+
+  const bundle = buildInjectBundle({ rootDir: ROOT_DIR, config: { asciiScene: 'dragon' } });
+  assert.doesNotThrow(() => new vm.Script(bundle, { filename: 'atelier-bundle-pdf-safe.js' }));
+  assert.ok(bundle.includes('syncPdfViewerSafeMode'), 'Compiled bundle must include PDF viewer safe mode');
+  assert.ok(bundle.includes('setStaticHold'), 'Compiled bundle must include WebGL static hold for PDF viewing');
+  assert.ok(bundle.includes('application/pdf'), 'Compiled bundle must self-guard against application/pdf documents');
+  assert.ok(DESTROY_EXPRESSION.includes('data-ag-pdf-active'), 'DESTROY_EXPRESSION must clear data-ag-pdf-active');
 });

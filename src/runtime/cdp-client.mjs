@@ -231,9 +231,13 @@ function fetchLoopbackJson(port, pathname, timeoutMs = 2000) {
   });
 }
 
+const NON_HTML_FILE_EXT_RE = /\.(?:pdf|png|jpe?g|gif|webp|avif|svg|ico|mp4|webm|mp3|wav|ogg|json|xml|txt|zip|wasm)$/i;
+const INELIGIBLE_LOOPBACK_PATH_RE = /(?:^\/(?:workers|api|mcp|voice|plugin)(?:\/|$)|\.pdf$)/i;
+
 /**
  * Determines whether a CDP target descriptor represents an eligible Antigravity renderer window.
- * Excludes DevTools frames, extension background pages, and non-page targets.
+ * Excludes DevTools frames, extension background pages, blank/pre-warmed WebContentsView targets,
+ * plugin sidecars, external browser tabs, PDF documents, and non-page targets.
  * @param {{ type?: string, url?: string, title?: string }} target
  * @returns {boolean}
  */
@@ -244,18 +248,35 @@ export function isEligiblePageTarget(target) {
   if (target.type !== 'page') {
     return false;
   }
-  const url = typeof target.url === 'string' ? target.url : '';
+  const url = typeof target.url === 'string' ? target.url.trim() : '';
+  if (!url) {
+    return false;
+  }
   if (
     url.startsWith('devtools://') ||
     url.startsWith('chrome-devtools://') ||
     url.startsWith('chrome-extension://') ||
     url.startsWith('chrome://') ||
     url.startsWith('chrome-untrusted://') ||
+    url.startsWith('plugin://') ||
+    url.startsWith('view-source:') ||
+    url.startsWith('javascript:') ||
     url.startsWith('data:') ||
     url.startsWith('blob:') ||
     url === 'about:blank'
   ) {
     return false;
+  }
+  if (url.startsWith('file://')) {
+    try {
+      const parsed = new URL(url);
+      if (NON_HTML_FILE_EXT_RE.test(parsed.pathname)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    return true;
   }
   if (url.startsWith('http://') || url.startsWith('https://')) {
     try {
@@ -264,11 +285,15 @@ export function isEligiblePageTarget(target) {
       if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]' && host !== '::1') {
         return false;
       }
+      if (INELIGIBLE_LOOPBACK_PATH_RE.test(parsed.pathname)) {
+        return false;
+      }
     } catch {
       return false;
     }
+    return true;
   }
-  return true;
+  return false;
 }
 
 /**

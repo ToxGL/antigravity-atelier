@@ -31,35 +31,82 @@
   display: none !important;
 }
 
-[data-ag-atelier="1"] ::selection {
+[data-ag-atelier="1"] :not(.pdf-sdk-root):not(.pdf-sdk-root *)::selection {
   background: var(--at-selection-bg);
   color: var(--at-text);
 }
 
-[data-ag-atelier="1"] ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+/* Scoped standard scrollbar theming (preserves Antigravity's .overlay-scrollbars,
+   .jetski-scrollable-element, .scrollbar-none, and .pdf-sdk-root scroll geometry) */
+[data-ag-atelier="1"] .at-popover,
+[data-ag-atelier="1"] .at-sidebar-body,
+[data-ag-atelier="1"] .md-table-scroll,
+[data-ag-atelier="1"]:not(.overlay-scrollbars) * {
+  scrollbar-color: var(--at-scrollbar-thumb) transparent;
+  scrollbar-width: thin;
 }
 
-[data-ag-atelier="1"] ::-webkit-scrollbar-track {
-  background: transparent;
+@supports not (scrollbar-color: auto) {
+  [data-ag-atelier="1"] .at-popover,
+  [data-ag-atelier="1"] .at-sidebar-body,
+  [data-ag-atelier="1"] .md-table-scroll,
+  [data-ag-atelier="1"]:not(.overlay-scrollbars) * {
+    scrollbar-width: auto;
+  }
+
+  [data-ag-atelier="1"] .at-popover::-webkit-scrollbar,
+  [data-ag-atelier="1"] .at-sidebar-body::-webkit-scrollbar,
+  [data-ag-atelier="1"] .md-table-scroll::-webkit-scrollbar,
+  [data-ag-atelier="1"]:not(.overlay-scrollbars) ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+
+  [data-ag-atelier="1"] .at-popover::-webkit-scrollbar-track,
+  [data-ag-atelier="1"] .at-sidebar-body::-webkit-scrollbar-track,
+  [data-ag-atelier="1"] .md-table-scroll::-webkit-scrollbar-track,
+  [data-ag-atelier="1"]:not(.overlay-scrollbars) ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  [data-ag-atelier="1"] .at-popover::-webkit-scrollbar-thumb,
+  [data-ag-atelier="1"] .at-sidebar-body::-webkit-scrollbar-thumb,
+  [data-ag-atelier="1"] .md-table-scroll::-webkit-scrollbar-thumb,
+  [data-ag-atelier="1"]:not(.overlay-scrollbars) ::-webkit-scrollbar-thumb {
+    background: var(--at-scrollbar-thumb);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+
+  [data-ag-atelier="1"] .at-popover::-webkit-scrollbar-thumb:hover,
+  [data-ag-atelier="1"] .at-sidebar-body::-webkit-scrollbar-thumb:hover,
+  [data-ag-atelier="1"] .md-table-scroll::-webkit-scrollbar-thumb:hover,
+  [data-ag-atelier="1"]:not(.overlay-scrollbars) ::-webkit-scrollbar-thumb:hover {
+    background: var(--at-scrollbar-thumb-hover);
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+
+  [data-ag-atelier="1"] .at-popover::-webkit-scrollbar-corner,
+  [data-ag-atelier="1"] .at-sidebar-body::-webkit-scrollbar-corner,
+  [data-ag-atelier="1"] .md-table-scroll::-webkit-scrollbar-corner,
+  [data-ag-atelier="1"]:not(.overlay-scrollbars) ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
 }
 
-[data-ag-atelier="1"] ::-webkit-scrollbar-thumb {
-  background: var(--at-scrollbar-thumb);
-  border-radius: 999px;
-  border: 2px solid transparent;
-  background-clip: padding-box;
+/* Isolate Antigravity's inline PDF.js viewer (.pdf-sdk-root) from Atelier paint/blur passes */
+[data-ag-atelier="1"] .pdf-sdk-root {
+  isolation: isolate;
+  contain: layout style;
 }
 
-[data-ag-atelier="1"] ::-webkit-scrollbar-thumb:hover {
-  background: var(--at-scrollbar-thumb-hover);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
-
-[data-ag-atelier="1"] ::-webkit-scrollbar-corner {
-  background: transparent;
+/* While a PDF viewer is actively open, remove GPU backdrop-filter blur passes from
+   conversation message cards to eliminate D3D11/ANGLE compositor contention with PDF.js canvases */
+html[data-ag-atelier="1"][data-ag-pdf-active="1"] {
+  --at-msg-box-filter: none;
+  --at-msg-box-toolbar-filter: none;
 }
 
 [data-ag-atelier="1"] :focus-visible {
@@ -251,10 +298,10 @@ html[data-ag-atelier="1"]:has(> body[data-has-drawer-browser-hole="true"]) .agy-
   border-bottom-color: var(--at-hairline-subtle) !important;
 }
 
-/* Dense opaque frosted glass on stacked Base-UI / Radix popovers & submenus (View Usage, Thinking effort, Model) so underlying text NEVER bleeds through */
-[data-ag-atelier="1"] [role="menu"],
-[data-ag-atelier="1"] [role="listbox"],
-[data-ag-atelier="1"] [role="dialog"]:not(.at-popover):not(.confirm-dialog) {
+/* Dense opaque frosted glass on stacked Base-UI / Radix popovers & submenus (View Usage, Thinking effort, Model) so underlying text NEVER bleeds through; excludes .pdf-sdk-root controls */
+[data-ag-atelier="1"] [role="menu"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"] [role="listbox"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"] [role="dialog"]:not(.at-popover):not(.confirm-dialog):not(.pdf-sdk-root *) {
   background-color: rgba(11, 13, 24, 0.96) !important;
   border-color: var(--at-glass-edge-popover) !important;
   -webkit-backdrop-filter: var(--at-glass-filter-popover);
@@ -262,33 +309,33 @@ html[data-ag-atelier="1"]:has(> body[data-has-drawer-browser-hole="true"]) .agy-
   box-shadow: var(--at-shadow-float);
 }
 
-[data-ag-atelier="1"][data-ag-scene="underwater"] [role="menu"],
-[data-ag-atelier="1"][data-ag-scene="underwater"] [role="listbox"],
-[data-ag-atelier="1"][data-ag-scene="underwater"] [role="dialog"]:not(.at-popover):not(.confirm-dialog) {
+[data-ag-atelier="1"][data-ag-scene="underwater"] [role="menu"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"][data-ag-scene="underwater"] [role="listbox"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"][data-ag-scene="underwater"] [role="dialog"]:not(.at-popover):not(.confirm-dialog):not(.pdf-sdk-root *) {
   background-color: rgba(8, 22, 30, 0.96) !important;
 }
 
-[data-ag-atelier="1"][data-ag-scene="beach"] [role="menu"],
-[data-ag-atelier="1"][data-ag-scene="beach"] [role="listbox"],
-[data-ag-atelier="1"][data-ag-scene="beach"] [role="dialog"]:not(.at-popover):not(.confirm-dialog) {
+[data-ag-atelier="1"][data-ag-scene="beach"] [role="menu"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"][data-ag-scene="beach"] [role="listbox"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"][data-ag-scene="beach"] [role="dialog"]:not(.at-popover):not(.confirm-dialog):not(.pdf-sdk-root *) {
   background-color: rgba(244, 242, 236, 0.98) !important;
 }
 
-[data-ag-atelier="1"][data-ag-scene="dragon"] [role="menu"],
-[data-ag-atelier="1"][data-ag-scene="dragon"] [role="listbox"],
-[data-ag-atelier="1"][data-ag-scene="dragon"] [role="dialog"]:not(.at-popover):not(.confirm-dialog) {
+[data-ag-atelier="1"][data-ag-scene="dragon"] [role="menu"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"][data-ag-scene="dragon"] [role="listbox"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"][data-ag-scene="dragon"] [role="dialog"]:not(.at-popover):not(.confirm-dialog):not(.pdf-sdk-root *) {
   background-color: rgba(238, 246, 243, 0.98) !important;
 }
 
-[data-ag-atelier="1"][data-ag-scene="kyoto"] [role="menu"],
-[data-ag-atelier="1"][data-ag-scene="kyoto"] [role="listbox"],
-[data-ag-atelier="1"][data-ag-scene="kyoto"] [role="dialog"]:not(.at-popover):not(.confirm-dialog) {
+[data-ag-atelier="1"][data-ag-scene="kyoto"] [role="menu"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"][data-ag-scene="kyoto"] [role="listbox"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"][data-ag-scene="kyoto"] [role="dialog"]:not(.at-popover):not(.confirm-dialog):not(.pdf-sdk-root *) {
   background-color: rgba(22, 16, 14, 0.97) !important;
 }
 
-[data-ag-atelier="1"][data-ag-scene="off"] [role="menu"],
-[data-ag-atelier="1"][data-ag-scene="off"] [role="listbox"],
-[data-ag-atelier="1"][data-ag-scene="off"] [role="dialog"]:not(.at-popover):not(.confirm-dialog) {
+[data-ag-atelier="1"][data-ag-scene="off"] [role="menu"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"][data-ag-scene="off"] [role="listbox"]:not(.pdf-sdk-root *),
+[data-ag-atelier="1"][data-ag-scene="off"] [role="dialog"]:not(.at-popover):not(.confirm-dialog):not(.pdf-sdk-root *) {
   background-color: rgba(18, 19, 24, 0.97) !important;
 }
 
@@ -469,6 +516,11 @@ html[data-ag-atelier="1"]:has(> body[data-has-drawer-browser-hole="true"]) .agy-
   background: var(--at-hover-bg) !important;
 }
 
+/* Keep Ctrl+1..9 sidebar shortcut pills legible over truncated conversation titles */
+[data-ag-atelier="1"] [data-testid="conversation-row-sidebar"] [data-testid="sidebar-row-shortcut-badge"] {
+  background: linear-gradient(to right, transparent 0%, var(--at-sidebar-solid) 32%) !important;
+}
+
 /* Live Antigravity overview panel & markdown code blocks */
 [data-ag-atelier="1"] [data-testid="overview-panel-host-gutter"] {
   background: var(--at-glass-sheen), var(--at-glass-tint) !important;
@@ -523,9 +575,9 @@ html[data-ag-atelier="1"]:has(> body[data-has-drawer-browser-hole="true"]) .agy-
   opacity: 0;
 }
 
-html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .surface-composer,
+html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .surface-composer:not([data-testid="subagent-tab-composer"] *),
 html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .at-composer,
-html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) [data-testid="agent-input-box"]:not(:has(.surface-composer)) {
+html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) [data-testid="agent-input-box"]:not([data-testid="subagent-tab-composer"] *):not(:has(.surface-composer)) {
   box-shadow:
     0 0 0 1px var(--at-thinking-glow),
     0 0 10px var(--at-thinking-glow),
@@ -533,15 +585,15 @@ html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1
     var(--at-shadow-composer) !important;
 }
 
-html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .surface-composer::after,
+html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .surface-composer:not([data-testid="subagent-tab-composer"] *)::after,
 html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .at-composer::after,
-html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) [data-testid="agent-input-box"]:not(:has(.surface-composer))::after {
+html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) [data-testid="agent-input-box"]:not([data-testid="subagent-tab-composer"] *):not(:has(.surface-composer))::after {
   opacity: 0.96;
 }
 
-html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .surface-composer::after,
+html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .surface-composer:not([data-testid="subagent-tab-composer"] *)::after,
 html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .at-composer::after,
-html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) [data-testid="agent-input-box"]:not(:has(.surface-composer))::after {
+html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) [data-testid="agent-input-box"]:not([data-testid="subagent-tab-composer"] *):not(:has(.surface-composer))::after {
   background-size: 200% 100%;
   background-repeat: repeat-x;
 }

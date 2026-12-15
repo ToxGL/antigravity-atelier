@@ -36,6 +36,11 @@ export const AGENT_LIFECYCLE_SELECTORS = Object.freeze({
   ])
 });
 
+export const PDF_VIEWER_SELECTORS = Object.freeze({
+  root: '.pdf-sdk-root, .pdf-viewer-container',
+  embedded: 'embed[type="application/pdf"], object[type="application/pdf"], iframe[src*=".pdf" i]'
+});
+
 export const BROWSER_HOLE_SELECTORS = Object.freeze({
   holeLeaf: Object.freeze([
     '[data-browser-hole]:not([data-browser-hole="false"])',
@@ -62,6 +67,7 @@ export const HOST_SELECTORS = Object.freeze({
     '.agy-shell > aside'
   ]),
   mainContentBody: Object.freeze([
+    '[data-main-content-body]',
     '[data-testid="main-content-body"]',
     '[data-testid="workspace-main"]',
     'main.agy-main',
@@ -80,6 +86,7 @@ export const HOST_SELECTORS = Object.freeze({
     'form[data-composer]'
   ]),
   composerFooter: Object.freeze([
+    '.agy-composer-footer',
     '[data-testid="composer-footer"]',
     '[data-testid="agent-input-footer"]',
     '[data-testid="agent-input-box"] footer',
@@ -133,6 +140,7 @@ export const HOST_SELECTORS = Object.freeze({
   ]),
   conversationTitle: Object.freeze([
     '[data-testid="conversation-title"]',
+    '[data-testid="conversation-row-sidebar"] span.truncate',
     '.at-nav-label',
     '.at-conv-title'
   ]),
@@ -438,7 +446,7 @@ export function findNativeEffortPanel(doc) {
     const m = menus[i];
     if (!m || !m.isConnected || isElementUnavailable(m)) continue;
     if (readAttr(m, 'data-ag-atelier-owned') === '1') continue;
-    if (typeof m.closest === 'function' && m.closest('[data-ag-atelier-owned="1"]')) continue;
+    if (typeof m.closest === 'function' && m.closest('[data-ag-atelier-owned="1"], .pdf-sdk-root, .pdf-viewer-container')) continue;
 
     const menuText = collapseText(m.textContent || '');
     const isOuterModelList = MODEL_ROW_NOISE_RE.test(menuText);
@@ -613,14 +621,23 @@ function isVisibleLifecycleElement(el) {
   return hasRect ? rectVisible : false;
 }
 
+function isInsideAuxiliaryTab(el) {
+  if (!el || typeof el.closest !== 'function') return false;
+  return Boolean(
+    el.closest('[data-testid="subagent-tab-content"], [data-testid="subagent-tab-composer"], .pdf-sdk-root, .pdf-viewer-container')
+  );
+}
+
 function resolveActiveConversationScopes(doc) {
   const mainBody = queryHost(doc, 'mainContentBody');
   const convView = queryHost(doc, 'conversationView');
-  const composer = queryHost(doc, 'composerBox');
+  const composers = queryHostAll(doc, 'composerBox');
+  const mainComposer = composers.find((el) => !isInsideAuxiliaryTab(el)) || composers[0] || null;
   const scopes = [];
 
   const addUnique = (el) => {
     if (!el || typeof el.querySelectorAll !== 'function') return;
+    if (isInsideAuxiliaryTab(el)) return;
     for (let i = 0; i < scopes.length; i += 1) {
       const existing = scopes[i];
       if (existing === el) return;
@@ -631,9 +648,13 @@ function resolveActiveConversationScopes(doc) {
 
   addUnique(mainBody);
   addUnique(convView);
-  addUnique(composer);
+  addUnique(mainComposer);
 
   if (scopes.length === 0 && typeof doc.querySelectorAll === 'function') {
+    // Never fall back to scanning an entire document dominated by a PDF viewer text layer
+    if (findVisiblePdfViewer(doc)) {
+      return scopes;
+    }
     scopes.push(doc);
   }
   return scopes;
@@ -801,6 +822,43 @@ function resolveHoleCornerRadii(el, holeRect, width, height) {
     br: roundCoord(Math.min(br, maxR)),
     bl: roundCoord(Math.min(bl, maxR))
   };
+}
+
+/**
+ * Returns the first visible inline PDF viewer root (.pdf-sdk-root / embedded PDF)
+ * when present in the host document, or null when no PDF is actively displayed.
+ *
+ * @param {Document | null | undefined} doc
+ * @returns {Element | null}
+ */
+export function findVisiblePdfViewer(doc) {
+  const root = doc ?? (typeof globalThis.document !== 'undefined' ? globalThis.document : null);
+  if (!root || typeof root.querySelectorAll !== 'function') return null;
+
+  const selectorList = [PDF_VIEWER_SELECTORS.root, PDF_VIEWER_SELECTORS.embedded];
+  for (let s = 0; s < selectorList.length; s += 1) {
+    let nodes;
+    try {
+      nodes = root.querySelectorAll(selectorList[s]);
+    } catch {
+      continue;
+    }
+    for (let i = 0; i < nodes.length; i += 1) {
+      const el = nodes[i];
+      if (!isBrowserHoleElementVisible(el)) continue;
+      if (typeof el.getBoundingClientRect === 'function') {
+        try {
+          const r = el.getBoundingClientRect();
+          if (r && r.width >= 24 && r.height >= 24) {
+            return el;
+          }
+        } catch {}
+      } else {
+        return el;
+      }
+    }
+  }
+  return null;
 }
 
 /**

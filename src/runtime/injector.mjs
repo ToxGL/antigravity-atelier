@@ -23,7 +23,7 @@ import {
   createBundleTemplate,
   DESTROY_EXPRESSION
 } from './bundle-builder.mjs';
-import { connectToPageTarget, listPageTargets } from './cdp-client.mjs';
+import { connectToPageTarget, isEligiblePageTarget, listPageTargets } from './cdp-client.mjs';
 import {
   getDefaultLockFilePath,
   getDefaultPluginDir,
@@ -506,10 +506,31 @@ export async function startWatchDaemon(options = {}) {
       entry.contexts.clear();
     });
 
+    async function detachSingleEntry(targetId, targetEntry) {
+      managedTargets.delete(targetId);
+      try {
+        if (targetEntry.docScriptId) {
+          await targetEntry.session
+            .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: targetEntry.docScriptId })
+            .catch(() => {});
+          targetEntry.docScriptId = null;
+        }
+        await targetEntry.session
+          .send('Runtime.removeBinding', { name: ATELIER_BINDING_NAME })
+          .catch(() => {});
+        await targetEntry.session.evaluate(DESTROY_EXPRESSION).catch(() => {});
+      } finally {
+        await targetEntry.session.close().catch(() => {});
+      }
+    }
+
     session.on('Page.frameNavigated', (params) => {
       const frame = params?.frame;
       if (frame && !frame.parentId && typeof frame.id === 'string') {
         entry.mainFrameId = frame.id;
+        if (typeof frame.url === 'string' && !isEligiblePageTarget({ type: 'page', url: frame.url })) {
+          detachSingleEntry(target.id, entry).catch(() => {});
+        }
       }
     });
 
@@ -520,8 +541,14 @@ export async function startWatchDaemon(options = {}) {
     try {
       await session.send('Page.enable');
       const frameTreeRes = await session.send('Page.getFrameTree').catch(() => null);
-      if (typeof frameTreeRes?.frameTree?.frame?.id === 'string') {
-        entry.mainFrameId = frameTreeRes.frameTree.frame.id;
+      const rootFrame = frameTreeRes?.frameTree?.frame;
+      if (typeof rootFrame?.id === 'string') {
+        entry.mainFrameId = rootFrame.id;
+      }
+      if (typeof rootFrame?.url === 'string' && !isEligiblePageTarget({ type: 'page', url: rootFrame.url })) {
+        managedTargets.delete(target.id);
+        await session.close().catch(() => {});
+        return;
       }
 
       await session.send('Runtime.enable');

@@ -31,9 +31,14 @@
   display: none !important;
 }
 
-[data-ag-atelier="1"] :not(.pdf-sdk-root):not(.pdf-sdk-root *)::selection {
+[data-ag-atelier="1"] ::selection {
   background: var(--at-selection-bg);
   color: var(--at-text);
+}
+
+[data-ag-atelier="1"] .pdf-sdk-root ::selection {
+  background: revert;
+  color: revert;
 }
 
 /* Scoped standard scrollbar theming (preserves Antigravity's .overlay-scrollbars,
@@ -96,15 +101,19 @@
   }
 }
 
-/* Isolate Antigravity's inline PDF.js viewer (.pdf-sdk-root) from Atelier paint/blur passes */
+/* Isolate Antigravity's inline PDF.js viewer (.pdf-sdk-root) stacking context without altering
+   its native @scope container-type: inline-size / ResizeObserver layout geometry */
 [data-ag-atelier="1"] .pdf-sdk-root {
   isolation: isolate;
-  contain: layout style;
 }
 
-/* While a PDF viewer is actively open, remove GPU backdrop-filter blur passes from
-   conversation message cards to eliminate D3D11/ANGLE compositor contention with PDF.js canvases */
+/* While a PDF viewer is actively open, disable all 6 GPU backdrop-filter blur tokens
+   to eliminate D3D11/ANGLE compositor contention with PDF.js 2D/OffscreenCanvas rasterization */
 html[data-ag-atelier="1"][data-ag-pdf-active="1"] {
+  --at-glass-filter: none;
+  --at-glass-filter-chrome: none;
+  --at-glass-filter-popover: none;
+  --at-glass-filter-code: none;
   --at-msg-box-filter: none;
   --at-msg-box-toolbar-filter: none;
 }
@@ -418,7 +427,7 @@ html[data-ag-atelier="1"]:has(> body[data-has-drawer-browser-hole="true"]) .agy-
   background-clip: text;
   color: transparent;
   font-weight: 600;
-  animation: at-ultra-flow 2.8s linear infinite;
+  animation: at-ultra-flow 2.8s steps(42, end) infinite;
 }
 
 [data-ag-atelier="1"][data-ag-scene="beach"] [data-testid="model-selector-trigger"] span[data-ag-atelier-effort-badge="1"][data-effort="xhigh"],
@@ -589,13 +598,6 @@ html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1
 html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .at-composer::after,
 html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) [data-testid="agent-input-box"]:not([data-testid="subagent-tab-composer"] *):not(:has(.surface-composer))::after {
   opacity: 0.96;
-}
-
-html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .surface-composer:not([data-testid="subagent-tab-composer"] *)::after,
-html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .at-composer::after,
-html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) [data-testid="agent-input-box"]:not([data-testid="subagent-tab-composer"] *):not(:has(.surface-composer))::after {
-  background-size: 200% 100%;
-  background-repeat: repeat-x;
 }
 
 [data-ag-atelier="1"] .surface-composer-card {
@@ -2297,7 +2299,7 @@ html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([d
   color: transparent;
   text-shadow: none;
   font-weight: 620;
-  animation: at-ultra-flow 2.8s linear infinite;
+  animation: at-ultra-flow 2.8s steps(42, end) infinite;
 }
 
 /* Machined tactile icon-only send button */
@@ -2538,7 +2540,7 @@ html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([d
   color: transparent;
   text-shadow: none;
   font-weight: 620;
-  animation: at-ultra-flow 2.8s linear infinite;
+  animation: at-ultra-flow 2.8s steps(42, end) infinite;
 }
 
 [data-ag-atelier="1"] .at-effort-section[data-effort="xhigh"] .at-effort-track {

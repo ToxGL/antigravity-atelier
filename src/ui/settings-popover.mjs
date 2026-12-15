@@ -2678,6 +2678,7 @@ export function createSettingsPopover({
   config,
   sound,
   version,
+  onOpen,
   onConfigChange,
   onUninstall
 } = {}) {
@@ -3529,6 +3530,9 @@ export function createSettingsPopover({
     }
     if (!popoverOpen) {
       resetConfirm();
+    }
+    if (prevOpen !== popoverOpen && popoverOpen && typeof onOpen === 'function') {
+      onOpen();
     }
     if (prevOpen !== popoverOpen && sound) {
       if (popoverOpen && typeof sound.playOpen === 'function') {

@@ -153,6 +153,7 @@ export const DESTROY_EXPRESSION = `(() => {
         root.removeAttribute('data-ag-agent-busy');
         root.removeAttribute('data-ag-browser-hole');
         root.removeAttribute('data-ag-pdf-active');
+        root.removeAttribute('data-ag-window-blurred');
         if (root.style && typeof root.style.removeProperty === 'function') {
           root.style.removeProperty('--at-msg-box-opacity');
         }
@@ -596,6 +597,7 @@ ${compiledModules}
   let holePointerDragging = false;
   let pdfViewerActive = false;
   let activePdfRootEl = null;
+  let windowBlurred = typeof document.hasFocus === 'function' ? !document.hasFocus() : false;
 
   let settingsPopoverController = null;
   let cachedSettingsRootEl = null;
@@ -707,6 +709,19 @@ ${compiledModules}
     }
   }
 
+  function syncWindowBlurredAttr() {
+    const root = document.documentElement;
+    if (!root) return;
+    const blurred = Boolean(!zenHidden && (windowBlurred || document.hidden));
+    if (blurred) {
+      if (root.getAttribute('data-ag-window-blurred') !== '1') {
+        root.setAttribute('data-ag-window-blurred', '1');
+      }
+    } else if (root.hasAttribute('data-ag-window-blurred')) {
+      root.removeAttribute('data-ag-window-blurred');
+    }
+  }
+
   function syncThinkingPulseAttr() {
     const root = document.documentElement;
     if (!root) return;
@@ -730,6 +745,9 @@ ${compiledModules}
       }
       if (root.hasAttribute('data-ag-agent-busy')) {
         root.removeAttribute('data-ag-agent-busy');
+      }
+      if (root.hasAttribute('data-ag-window-blurred')) {
+        root.removeAttribute('data-ag-window-blurred');
       }
       if (root.getAttribute('data-ag-zen') !== '1') {
         root.setAttribute('data-ag-zen', '1');
@@ -780,6 +798,7 @@ ${compiledModules}
       root.removeAttribute('data-ag-reduced-motion');
     }
     syncThinkingPulseAttr();
+    syncWindowBlurredAttr();
   }
 
   function ensureAsciiBackdrop(pass) {
@@ -1037,7 +1056,11 @@ ${compiledModules}
       !lastHoleActive &&
       lastHoleCount === 0 &&
       lastHoleSignature === '' &&
-      !(document.querySelector && document.querySelector('[data-browser-hole]:not([data-browser-hole="false"])'))
+      !(
+        !pdfViewerActive &&
+        document.querySelector &&
+        document.querySelector('[data-browser-hole]:not([data-browser-hole="false"])')
+      )
     ) {
       if (root && root.hasAttribute('data-ag-browser-hole')) {
         root.removeAttribute('data-ag-browser-hole');
@@ -1346,6 +1369,11 @@ ${compiledModules}
         config: currentConfig,
         sound: soundController,
         version: VERSION,
+        onOpen() {
+          if (!pdfViewerActive && !zenHidden && asciiController && typeof asciiController.prewarm === 'function') {
+            asciiController.prewarm();
+          }
+        },
         onConfigChange(_nextCfg, patch) {
           updateLocalConfig(patch, true);
         },
@@ -2168,7 +2196,20 @@ ${compiledModules}
 
   function handleVisibilityChange() {
     if (destroyed) return;
+    syncWindowBlurredAttr();
     scheduleAgentStateCheck();
+  }
+
+  function handleWindowBlur() {
+    if (destroyed) return;
+    windowBlurred = true;
+    syncWindowBlurredAttr();
+  }
+
+  function handleWindowFocus() {
+    if (destroyed) return;
+    windowBlurred = false;
+    syncWindowBlurredAttr();
   }
 
   function reconcileDom() {
@@ -2434,6 +2475,8 @@ ${compiledModules}
 
     document.removeEventListener('DOMContentLoaded', reconcileDom);
     document.removeEventListener('visibilitychange', handleVisibilityChange);
+    window.removeEventListener('blur', handleWindowBlur);
+    window.removeEventListener('focus', handleWindowFocus);
     document.removeEventListener('pointerdown', handleAudioGestureUnlock, true);
     document.removeEventListener('keydown', handleAtelierShortcutKeydown, true);
     document.removeEventListener('keydown', handleAudioKeydown, true);
@@ -2521,6 +2564,7 @@ ${compiledModules}
       root.removeAttribute('data-ag-agent-busy');
       root.removeAttribute('data-ag-browser-hole');
       root.removeAttribute('data-ag-pdf-active');
+      root.removeAttribute('data-ag-window-blurred');
       if (root.style && typeof root.style.removeProperty === 'function') {
         root.style.removeProperty('--at-msg-box-opacity');
       }
@@ -2644,6 +2688,8 @@ ${compiledModules}
   document.addEventListener('keydown', handleAudioKeydown, true);
   document.addEventListener('click', handleGlobalAstralClick, true);
   document.addEventListener('visibilitychange', handleVisibilityChange);
+  window.addEventListener('blur', handleWindowBlur);
+  window.addEventListener('focus', handleWindowFocus);
   window.addEventListener('popstate', handleConversationNavigation);
   window.addEventListener('hashchange', handleConversationNavigation);
   if (window.navigation && typeof window.navigation.addEventListener === 'function') {
@@ -2668,24 +2714,33 @@ ${compiledModules}
       let isUrgent = false;
       let hasBrowserHoleChange = false;
       let hasPdfChange = false;
+      let sawPdfMutation = false;
       const limit = Math.min(mutations.length, MAX_MUTATIONS_PER_SCAN);
       for (let i = 0; i < limit; i += 1) {
         const mutation = mutations[i];
         if (isMutationPurelyAtelierOwned(mutation)) {
           continue;
         }
-        // Ignore high-frequency PDF.js text-layer / canvas mutations inside an already-tracked PDF viewer
+        // Ignore high-frequency PDF.js text-layer / canvas mutations inside an already-tracked PDF viewer;
+        // if safe mode has not engaged yet (e.g. side panel mid-transition), immediately trigger activation.
         if (isInsidePdfViewer(mutation.target)) {
+          sawPdfMutation = true;
+          if (!pdfViewerActive) {
+            hasPdfChange = true;
+          }
           continue;
         }
         hasRelevant = true;
-        if (
-          mutation.type === 'attributes' &&
-          (mutation.attributeName === 'data-has-browser-hole' ||
+        if (mutation.type === 'attributes') {
+          if (
+            mutation.attributeName === 'data-has-browser-hole' ||
             mutation.attributeName === 'data-has-drawer-browser-hole' ||
-            mutation.attributeName === 'data-browser-hole')
-        ) {
-          hasBrowserHoleChange = true;
+            mutation.attributeName === 'data-browser-hole'
+          ) {
+            hasBrowserHoleChange = true;
+          } else if (mutation.attributeName === 'data-side-panel-open') {
+            hasPdfChange = true;
+          }
         }
         if (mutation.type === 'childList' && !hasPdfChange) {
           const added = mutation.addedNodes;
@@ -2695,7 +2750,7 @@ ${compiledModules}
               n &&
               n.nodeType === 1 &&
               ((typeof n.matches === 'function' && n.matches(PDF_VIEWER_SELECTORS.root)) ||
-                (n.childElementCount <= 12 &&
+                (n.childElementCount <= 16 &&
                   typeof n.querySelector === 'function' &&
                   n.querySelector(PDF_VIEWER_SELECTORS.root)))
             ) {
@@ -2703,8 +2758,24 @@ ${compiledModules}
               break;
             }
           }
-          if (!hasPdfChange && pdfViewerActive && (!activePdfRootEl || !activePdfRootEl.isConnected)) {
-            hasPdfChange = true;
+          if (!hasPdfChange && pdfViewerActive) {
+            if (!activePdfRootEl || !activePdfRootEl.isConnected) {
+              hasPdfChange = true;
+            } else {
+              const removed = mutation.removedNodes;
+              for (let j = 0; j < removed.length && j < 4; j += 1) {
+                const n = removed[j];
+                if (
+                  n &&
+                  n.nodeType === 1 &&
+                  ((typeof n.matches === 'function' && n.matches(PDF_VIEWER_SELECTORS.root)) ||
+                    (typeof n.contains === 'function' && n.contains(activePdfRootEl)))
+                ) {
+                  hasPdfChange = true;
+                  break;
+                }
+              }
+            }
           }
         }
         if (!isUrgent && isModelPanelMutation(mutation)) {
@@ -2715,9 +2786,15 @@ ${compiledModules}
         }
       }
       if (!hasRelevant && mutations.length > MAX_MUTATIONS_PER_SCAN) {
-        // Large burst (e.g. initial PDF or chat mount): verify PDF safe mode once without scanning all nodes
-        hasRelevant = true;
-        hasPdfChange = true;
+        if (!pdfViewerActive) {
+          // Large burst (e.g. initial PDF or chat mount): verify PDF safe mode once without scanning all nodes
+          hasPdfChange = true;
+          if (!sawPdfMutation) {
+            hasRelevant = true;
+          }
+        } else if (!sawPdfMutation) {
+          hasRelevant = true;
+        }
       }
       if (hasPdfChange && !zenHidden) {
         syncPdfViewerSafeMode();
@@ -2751,6 +2828,7 @@ ${compiledModules}
           'aria-selected',
           'data-state',
           'data-open',
+          'data-side-panel-open',
           'data-has-browser-hole',
           'data-has-drawer-browser-hole',
           'data-browser-hole',

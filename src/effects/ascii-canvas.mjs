@@ -117,6 +117,7 @@ const NOOP_CONTROLLER = Object.freeze({
   setPaused() {},
   setStaticHold() {},
   setReducedMotion() {},
+  prewarm() {},
   refresh() {},
   getDebugInfo() {
     return {
@@ -3641,7 +3642,7 @@ export function createAsciiBackground({
   let rows = 1;
   let fboW = 2;
   let fboH = 2;
-  let windowFocused = true;
+  let windowFocused = typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : true;
   let resizeTimer = 0;
 
   let vao = null;
@@ -3741,6 +3742,13 @@ export function createAsciiBackground({
       window.clearTimeout(offClearTimer);
       offClearTimer = 0;
     }
+  }
+
+  function clearPrewarmTimers() {
+    for (let i = 0; i < prewarmTimers.length; i += 1) {
+      window.clearTimeout(prewarmTimers[i]);
+    }
+    prewarmTimers.length = 0;
   }
 
   function ensureDummyPrevTex() {
@@ -3897,12 +3905,17 @@ export function createAsciiBackground({
   }
 
   function schedulePrewarm() {
-    if (!glReady || contextLost || destroyed) return;
-    let delay = 80;
+    if (!glReady || contextLost || destroyed || staticHold || paused || contentSkipped || currentScene === 'off' || document.hidden) {
+      return;
+    }
+    clearPrewarmTimers();
+    let delay = 1200;
     for (const name of RENDERABLE_SCENES) {
       if (sceneEntries[name]) continue;
       const tid = window.setTimeout(() => {
-        if (destroyed || contextLost || staticHold || contentSkipped) return;
+        if (destroyed || contextLost || staticHold || paused || contentSkipped || currentScene === 'off' || document.hidden) {
+          return;
+        }
         const entry = kickCompileScene(name);
         // When KHR_parallel_shader_compile is unavailable, finalize & warm PSO during idle boot
         if (entry && !parallelExt && !document.hidden && !paused) {
@@ -3910,7 +3923,7 @@ export function createAsciiBackground({
         }
       }, delay);
       prewarmTimers.push(tid);
-      delay += parallelExt ? 120 : 260;
+      delay += parallelExt ? 750 : 950;
     }
   }
 
@@ -4146,8 +4159,30 @@ export function createAsciiBackground({
 
   /* =============================== Loop =============================== */
   let raf = 0;
+  let frameTimer = 0;
   let lastNow = 0;
   let simT = 9.4;
+
+  function scheduleNextFrame(delayMs) {
+    if (destroyed || raf || frameTimer) return;
+    if (document.hidden || currentScene === 'off' || contextLost || paused || contentSkipped) {
+      lastNow = 0;
+      return;
+    }
+    if (delayMs > 4) {
+      frameTimer = window.setTimeout(() => {
+        frameTimer = 0;
+        if (destroyed || raf) return;
+        if (document.hidden || currentScene === 'off' || contextLost || paused || contentSkipped) {
+          lastNow = 0;
+          return;
+        }
+        raf = window.requestAnimationFrame(frame);
+      }, Math.round(delayMs));
+      return;
+    }
+    raf = window.requestAnimationFrame(frame);
+  }
 
   function frame(now) {
     raf = 0;
@@ -4173,7 +4208,7 @@ export function createAsciiBackground({
     const waitingCompile = Boolean(entry && !entry.ready && !entry.failed);
 
     if (!waitingCompile && !fadeActive && lastNow && (now - lastNow) < (minInterval - 2)) {
-      raf = window.requestAnimationFrame(frame);
+      scheduleNextFrame(minInterval - (now - lastNow) - 4);
       return;
     }
     const dt = lastNow ? Math.min(0.14, (now - lastNow) / 1000) : 0;
@@ -4185,11 +4220,15 @@ export function createAsciiBackground({
     if (isStaticOnly() && painted && !fadeActive) {
       return;
     }
-    raf = window.requestAnimationFrame(frame);
+    if (waitingCompile || fadeActive) {
+      raf = window.requestAnimationFrame(frame);
+    } else {
+      scheduleNextFrame(Math.max(0, minInterval - 8));
+    }
   }
 
   function start() {
-    if (destroyed || raf) return;
+    if (destroyed || raf || frameTimer) return;
     if (document.hidden || currentScene === 'off' || contextLost || paused || contentSkipped) return;
     if (isStaticOnly()) {
       const painted = renderFrame(simT);
@@ -4199,6 +4238,10 @@ export function createAsciiBackground({
   }
 
   function stop() {
+    if (frameTimer) {
+      window.clearTimeout(frameTimer);
+      frameTimer = 0;
+    }
     if (raf) window.cancelAnimationFrame(raf);
     raf = 0;
     lastNow = 0;
@@ -4208,6 +4251,7 @@ export function createAsciiBackground({
   const onContextLost = (e) => {
     e.preventDefault();
     contextLost = true;
+    clearPrewarmTimers();
     cancelCrossfade();
     clearOffTimer();
     fadePrevTex = null;
@@ -4223,7 +4267,6 @@ export function createAsciiBackground({
     for (const k of Object.keys(sceneEntries)) delete sceneEntries[k];
     if (initWebGL()) {
       rebuildFboAndAtlas();
-      schedulePrewarm();
       start();
     }
   };
@@ -4242,6 +4285,10 @@ export function createAsciiBackground({
   const onFocus = () => {
     if (!windowFocused) {
       windowFocused = true;
+      if (frameTimer) {
+        window.clearTimeout(frameTimer);
+        frameTimer = 0;
+      }
       lastNow = 0;
       if (!document.hidden && currentScene !== 'off' && !contextLost && !paused && !contentSkipped && !isStaticOnly()) {
         start();
@@ -4294,7 +4341,6 @@ export function createAsciiBackground({
   canvas.style.opacity = currentScene === 'off' ? '0' : String(currentOpacity);
   renderFrame(simT);
   start();
-  schedulePrewarm();
 
   return {
     setScene(next) {
@@ -4306,6 +4352,7 @@ export function createAsciiBackground({
 
       // World -> Off: let compositor smoothly fade canvas opacity to 0 over 320ms before clearing
       if (s === 'off') {
+        clearPrewarmTimers();
         cancelCrossfade();
         currentScene = 'off';
         stop();
@@ -4360,6 +4407,7 @@ export function createAsciiBackground({
         stop();
         return;
       }
+      stop();
       const nowMs = performance.now();
       const painted = renderFrame(simT, nowMs);
       if (isStaticOnly() && painted) {
@@ -4367,7 +4415,7 @@ export function createAsciiBackground({
         return;
       }
       lastNow = painted ? nowMs : 0;
-      if (!raf) start();
+      start();
     },
     setOpacity(next) {
       if (typeof next !== 'number' || !Number.isFinite(next)) return;
@@ -4386,6 +4434,7 @@ export function createAsciiBackground({
         resizeTimer = 0;
       }
       if (paused) {
+        clearPrewarmTimers();
         stop();
         return;
       }
@@ -4405,13 +4454,13 @@ export function createAsciiBackground({
       if (h === staticHold) return;
       staticHold = h;
       if (staticHold) {
+        clearPrewarmTimers();
         cancelCrossfade();
         stop();
         return;
       }
       if (!destroyed && !paused && !contentSkipped && !document.hidden && !contextLost && currentScene !== 'off') {
         lastNow = 0;
-        schedulePrewarm();
         start();
       }
     },
@@ -4421,6 +4470,9 @@ export function createAsciiBackground({
       if (isStaticOnly()) cancelCrossfade();
       stop();
       if (!paused && !contentSkipped) start();
+    },
+    prewarm() {
+      schedulePrewarm();
     },
     refresh() {
       if (resizeTimer) {
@@ -4468,8 +4520,7 @@ export function createAsciiBackground({
         window.clearTimeout(resizeTimer);
         resizeTimer = 0;
       }
-      for (const tid of prewarmTimers) window.clearTimeout(tid);
-      prewarmTimers.length = 0;
+      clearPrewarmTimers();
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
       document.removeEventListener('visibilitychange', onVis);

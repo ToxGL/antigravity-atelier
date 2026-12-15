@@ -3428,14 +3428,18 @@ test('pdf safety & app alignment: target filtering, PDF viewer isolation, update
   assert.equal(HOST_SELECTORS.mainContentBody[0], '[data-main-content-body]');
   assert.equal(HOST_SELECTORS.composerFooter[0], '.agy-composer-footer');
   assert.ok(HOST_SELECTORS.conversationTitle.includes('[data-testid="conversation-row-sidebar"] span.truncate'));
+  assert.ok(PDF_VIEWER_SELECTORS.root.includes('[data-testid="artifact-pdf-view"]'));
+  assert.ok(PDF_VIEWER_SELECTORS.root.includes('.jetski-pdf-viewer-host'));
   assert.ok(PDF_VIEWER_SELECTORS.root.includes('.pdf-sdk-root'));
 
-  // 3. findVisiblePdfViewer detects visible .pdf-sdk-root and ignores hidden/zero-size nodes
+  // 3. findVisiblePdfViewer detects visible .pdf-sdk-root, ignores hidden/zero-size/closed-side-panel nodes,
+  //    and catches frame-0 opening side panels ([data-side-panel-open="true"]) even mid-transition
   const visiblePdfEl = {
     isConnected: true,
     hidden: false,
     style: {},
     getAttribute: () => null,
+    closest: () => null,
     getBoundingClientRect: () => ({ width: 800, height: 900, left: 400, top: 46, right: 1200, bottom: 946 }),
   };
   const hiddenPdfEl = {
@@ -3443,16 +3447,43 @@ test('pdf safety & app alignment: target filtering, PDF viewer isolation, update
     hidden: false,
     style: { display: 'none' },
     getAttribute: () => null,
+    closest: () => null,
     getBoundingClientRect: () => ({ width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 }),
+  };
+  const closedSidePanelPdfEl = {
+    isConnected: true,
+    hidden: false,
+    style: {},
+    getAttribute: () => null,
+    closest: (sel) => (sel.includes('data-side-panel-open="false"') ? {} : null),
+    getBoundingClientRect: () => ({ width: 775, height: 900, left: 1400, top: 0, right: 2175, bottom: 900 }),
+  };
+  const openingSidePanelPdfEl = {
+    isConnected: true,
+    hidden: false,
+    style: {},
+    getAttribute: () => null,
+    closest: (sel) => (sel.includes('data-side-panel-open="true"') ? {} : null),
+    getBoundingClientRect: () => ({ width: 8, height: 900, left: 1392, top: 0, right: 1400, bottom: 900 }),
   };
   const pdfDoc = {
     querySelectorAll(sel) {
-      if (sel.includes('.pdf-sdk-root')) return [hiddenPdfEl, visiblePdfEl];
+      if (sel.includes('.pdf-sdk-root')) return [hiddenPdfEl, closedSidePanelPdfEl, visiblePdfEl];
       return [];
     },
     querySelector: () => null,
   };
   assert.equal(findVisiblePdfViewer(pdfDoc), visiblePdfEl);
+  assert.equal(
+    findVisiblePdfViewer({ querySelectorAll: (sel) => (sel.includes('.pdf-sdk-root') ? [closedSidePanelPdfEl] : []) }),
+    null,
+    'Offscreen closed side panel ([data-side-panel-open="false"]) must not trigger PDF safe mode'
+  );
+  assert.equal(
+    findVisiblePdfViewer({ querySelectorAll: (sel) => (sel.includes('.pdf-sdk-root') ? [openingSidePanelPdfEl] : []) }),
+    openingSidePanelPdfEl,
+    'Opening side panel ([data-side-panel-open="true"]) must trigger PDF safe mode on frame 0'
+  );
   // detectAgentDomState must NOT fall back to scanning an entire PDF document when no conversation scope exists
   assert.deepEqual(detectAgentDomState(pdfDoc), { busy: false, awaitingApproval: false });
 
@@ -3469,8 +3500,9 @@ test('pdf safety & app alignment: target filtering, PDF viewer isolation, update
   };
   assert.equal(findNativeEffortPanel({ querySelectorAll: () => [pdfMenu] }), null);
 
-  // 5. Stylesheet & bundle invariants for PDF isolation, scoped scrollbars, and static WebGL hold
+  // 5. Stylesheet & bundle invariants for PDF isolation, full 6-token GPU blur relief, stepped 15fps shimmer, and static WebGL hold
   const enhancerCss = await fs.readFile(path.join(ROOT_DIR, 'src/styles/enhancer.css'), 'utf8');
+  const motionCss = await fs.readFile(path.join(ROOT_DIR, 'src/styles/motion.css'), 'utf8');
   assert.equal(
     /\[data-ag-atelier="1"\]\s+::-webkit-scrollbar\s*\{/.test(enhancerCss),
     false,
@@ -3478,6 +3510,41 @@ test('pdf safety & app alignment: target filtering, PDF viewer isolation, update
   );
   assert.ok(enhancerCss.includes('scrollbar-color: var(--at-scrollbar-thumb) transparent'));
   assert.ok(enhancerCss.includes('html[data-ag-atelier="1"][data-ag-pdf-active="1"]'));
+  assert.equal(
+    enhancerCss.includes(':not(.pdf-sdk-root):not(.pdf-sdk-root *)::selection'),
+    false,
+    'Selection rule must avoid complex descendant :not(.pdf-sdk-root *) matching across PDF text layers'
+  );
+  const pdfActiveMatch = enhancerCss.match(/html\[data-ag-atelier="1"\]\[data-ag-pdf-active="1"\]\s*\{([\s\S]*?)\}/);
+  assert.ok(pdfActiveMatch, 'Expected html[data-ag-atelier="1"][data-ag-pdf-active="1"] token override block');
+  for (const token of [
+    '--at-glass-filter',
+    '--at-glass-filter-chrome',
+    '--at-glass-filter-popover',
+    '--at-glass-filter-code',
+    '--at-msg-box-filter',
+    '--at-msg-box-toolbar-filter',
+  ]) {
+    assert.ok(
+      new RegExp(`${token}\\s*:\\s*none\\s*;`).test(pdfActiveMatch[1]),
+      `Expected ${token}: none; while data-ag-pdf-active="1"`
+    );
+  }
+  const pdfRootRule = enhancerCss.match(/\[data-ag-atelier="1"\]\s+\.pdf-sdk-root\s*\{([\s\S]*?)\}/);
+  assert.ok(pdfRootRule, 'Expected .pdf-sdk-root isolation block');
+  assert.equal(
+    /contain\s*:/.test(pdfRootRule[1]),
+    false,
+    '.pdf-sdk-root must not override layout containment alongside native @scope container-type: inline-size'
+  );
+  assert.equal(
+    /at-ultra-flow\s+2\.8s\s+linear\s+infinite/.test(enhancerCss) || /at-ultra-flow/.test(motionCss),
+    false,
+    'at-ultra-flow must use stepped 15fps pacing rather than continuous 240Hz linear background-position repaints'
+  );
+  assert.ok(enhancerCss.includes('animation: at-ultra-flow 2.8s steps(42, end) infinite;'));
+  assert.ok(motionCss.includes('[data-ag-pdf-active="1"]'));
+  assert.ok(motionCss.includes('[data-ag-window-blurred="1"]'));
   assert.ok(enhancerCss.includes(':not(.pdf-sdk-root *)'));
   assert.ok(enhancerCss.includes(':not([data-testid="subagent-tab-composer"] *)'));
 
@@ -3485,6 +3552,11 @@ test('pdf safety & app alignment: target filtering, PDF viewer isolation, update
   assert.doesNotThrow(() => new vm.Script(bundle, { filename: 'atelier-bundle-pdf-safe.js' }));
   assert.ok(bundle.includes('syncPdfViewerSafeMode'), 'Compiled bundle must include PDF viewer safe mode');
   assert.ok(bundle.includes('setStaticHold'), 'Compiled bundle must include WebGL static hold for PDF viewing');
+  assert.ok(bundle.includes('clearPrewarmTimers'), 'Compiled bundle must cancel shader prewarm on static hold/pause');
+  assert.ok(bundle.includes('scheduleNextFrame'), 'Compiled bundle must use timer-paced WebGL ticks instead of 240Hz rAF polling');
+  assert.ok(bundle.includes('data-side-panel-open'), 'Compiled bundle must observe data-side-panel-open transitions');
+  assert.ok(bundle.includes('data-ag-window-blurred'), 'Compiled bundle must track window blur state');
   assert.ok(bundle.includes('application/pdf'), 'Compiled bundle must self-guard against application/pdf documents');
   assert.ok(DESTROY_EXPRESSION.includes('data-ag-pdf-active'), 'DESTROY_EXPRESSION must clear data-ag-pdf-active');
+  assert.ok(DESTROY_EXPRESSION.includes('data-ag-window-blurred'), 'DESTROY_EXPRESSION must clear data-ag-window-blurred');
 });

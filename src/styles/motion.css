@@ -136,19 +136,30 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .surface-composer::after,
-  html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .at-composer::after,
-  html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) [data-testid="agent-input-box"]:not(:has(.surface-composer))::after {
+  html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]):not([data-ag-pdf-active="1"]):not([data-ag-window-blurred="1"]) .surface-composer::after,
+  html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]):not([data-ag-pdf-active="1"]):not([data-ag-window-blurred="1"]) .at-composer::after,
+  html[data-ag-atelier="1"][data-ag-agent-busy="1"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]):not([data-ag-pdf-active="1"]):not([data-ag-window-blurred="1"]) [data-testid="agent-input-box"]:not(:has(.surface-composer))::after {
     animation: at-thinking-breathe 2.2s ease-in-out infinite;
   }
+}
 
-  html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .surface-composer::after,
-  html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) .at-composer::after,
-  html[data-ag-atelier="1"][data-ag-agent-busy="1"][data-ag-effort="xhigh"]:not([data-ag-reduced-motion="1"]):not([data-ag-zen="1"]) [data-testid="agent-input-box"]:not(:has(.surface-composer))::after {
-    animation:
-      at-thinking-breathe 2.2s ease-in-out infinite,
-      at-ultra-flow 2.8s linear infinite;
-  }
+/* Suspend persistent Atelier CSS animations while a PDF viewer is open or the window is unfocused
+   so Chromium's GPU process and main thread drop to 0% idle animation work on high-refresh displays. */
+html[data-ag-atelier="1"][data-ag-pdf-active="1"] [data-ag-atelier-effort-badge="1"][data-effort="xhigh"],
+html[data-ag-atelier="1"][data-ag-pdf-active="1"] .at-model-effort-text[data-effort="xhigh"],
+html[data-ag-atelier="1"][data-ag-pdf-active="1"] .at-model-effort-pill[data-effort="xhigh"],
+html[data-ag-atelier="1"][data-ag-pdf-active="1"] .at-effort-section[data-effort="xhigh"] .at-effort-badge-element,
+html[data-ag-atelier="1"][data-ag-pdf-active="1"] .surface-composer::after,
+html[data-ag-atelier="1"][data-ag-pdf-active="1"] .at-composer::after,
+html[data-ag-atelier="1"][data-ag-pdf-active="1"] [data-testid="agent-input-box"]:not(:has(.surface-composer))::after,
+html[data-ag-atelier="1"][data-ag-window-blurred="1"] [data-ag-atelier-effort-badge="1"][data-effort="xhigh"],
+html[data-ag-atelier="1"][data-ag-window-blurred="1"] .at-model-effort-text[data-effort="xhigh"],
+html[data-ag-atelier="1"][data-ag-window-blurred="1"] .at-model-effort-pill[data-effort="xhigh"],
+html[data-ag-atelier="1"][data-ag-window-blurred="1"] .at-effort-section[data-effort="xhigh"] .at-effort-badge-element,
+html[data-ag-atelier="1"][data-ag-window-blurred="1"] .surface-composer::after,
+html[data-ag-atelier="1"][data-ag-window-blurred="1"] .at-composer::after,
+html[data-ag-atelier="1"][data-ag-window-blurred="1"] [data-testid="agent-input-box"]:not(:has(.surface-composer))::after {
+  animation: none !important;
 }
 
 [data-ag-atelier-owned="1"].at-zen-toast,

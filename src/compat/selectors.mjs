@@ -37,7 +37,7 @@ export const AGENT_LIFECYCLE_SELECTORS = Object.freeze({
 });
 
 export const PDF_VIEWER_SELECTORS = Object.freeze({
-  root: '.pdf-sdk-root, .pdf-viewer-container',
+  root: '[data-testid="artifact-pdf-view"], .jetski-pdf-viewer-host, .pdf-sdk-root, .pdf-viewer-container',
   embedded: 'embed[type="application/pdf"], object[type="application/pdf"], iframe[src*=".pdf" i]'
 });
 
@@ -446,7 +446,7 @@ export function findNativeEffortPanel(doc) {
     const m = menus[i];
     if (!m || !m.isConnected || isElementUnavailable(m)) continue;
     if (readAttr(m, 'data-ag-atelier-owned') === '1') continue;
-    if (typeof m.closest === 'function' && m.closest('[data-ag-atelier-owned="1"], .pdf-sdk-root, .pdf-viewer-container')) continue;
+    if (typeof m.closest === 'function' && m.closest('[data-ag-atelier-owned="1"], [data-testid="artifact-pdf-view"], .jetski-pdf-viewer-host, .pdf-sdk-root, .pdf-viewer-container')) continue;
 
     const menuText = collapseText(m.textContent || '');
     const isOuterModelList = MODEL_ROW_NOISE_RE.test(menuText);
@@ -624,7 +624,7 @@ function isVisibleLifecycleElement(el) {
 function isInsideAuxiliaryTab(el) {
   if (!el || typeof el.closest !== 'function') return false;
   return Boolean(
-    el.closest('[data-testid="subagent-tab-content"], [data-testid="subagent-tab-composer"], .pdf-sdk-root, .pdf-viewer-container')
+    el.closest('[data-testid="subagent-tab-content"], [data-testid="subagent-tab-composer"], [data-side-panel-body], [data-testid="artifact-pdf-view"], .jetski-pdf-viewer-host, .pdf-sdk-root, .pdf-viewer-container')
   );
 }
 
@@ -835,6 +835,19 @@ export function findVisiblePdfViewer(doc) {
   const root = doc ?? (typeof globalThis.document !== 'undefined' ? globalThis.document : null);
   if (!root || typeof root.querySelectorAll !== 'function') return null;
 
+  const vw =
+    typeof globalThis.window !== 'undefined' &&
+    Number.isFinite(globalThis.window.innerWidth) &&
+    globalThis.window.innerWidth > 0
+      ? globalThis.window.innerWidth
+      : 0;
+  const vh =
+    typeof globalThis.window !== 'undefined' &&
+    Number.isFinite(globalThis.window.innerHeight) &&
+    globalThis.window.innerHeight > 0
+      ? globalThis.window.innerHeight
+      : 0;
+
   const selectorList = [PDF_VIEWER_SELECTORS.root, PDF_VIEWER_SELECTORS.embedded];
   for (let s = 0; s < selectorList.length; s += 1) {
     let nodes;
@@ -846,10 +859,27 @@ export function findVisiblePdfViewer(doc) {
     for (let i = 0; i < nodes.length; i += 1) {
       const el = nodes[i];
       if (!isBrowserHoleElementVisible(el)) continue;
+      if (typeof el.closest === 'function') {
+        if (el.closest('[data-side-panel-open="false"], [hidden], [aria-hidden="true"]')) {
+          continue;
+        }
+        if (el.closest('[data-side-panel-open="true"]')) {
+          return el;
+        }
+      }
       if (typeof el.getBoundingClientRect === 'function') {
         try {
           const r = el.getBoundingClientRect();
           if (r && r.width >= 24 && r.height >= 24) {
+            if (vw > 0 && vh > 0) {
+              const left = Number.isFinite(r.left) ? r.left : 0;
+              const top = Number.isFinite(r.top) ? r.top : 0;
+              const right = Number.isFinite(r.right) ? r.right : left + r.width;
+              const bottom = Number.isFinite(r.bottom) ? r.bottom : top + r.height;
+              if (right <= 0 || bottom <= 0 || left >= vw || top >= vh) {
+                continue;
+              }
+            }
             return el;
           }
         } catch {}

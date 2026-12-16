@@ -1,12 +1,9 @@
 /**
  * Antigravity Atelier — 1-Click Lossless Uninstall & Revert Engine
  *
- * Includes:
- *   1. Pure-Node [MS-SHLLINK] binary Windows .lnk parser & lossless updater
- *      (adds and cleanly strips --remote-debugging-port=0 with zero external shells).
- *   2. Watcher daemon graceful shutdown via loopback control lock file (never kills Antigravity).
- *   3. Live CDP DOM & script revert across open Antigravity windows without restart.
- *   4. Config JSON (~/.gemini/config/antigravity-atelier.json) & plugin directory cleanup.
+ * Pure-Node [MS-SHLLINK] binary .lnk parser/updater, macOS LaunchAgent &
+ * Gatekeeper-safe launcher app lifecycle, watcher shutdown, live CDP revert,
+ * and config/plugin cleanup.
  */
 
 import { execFile } from 'node:child_process';
@@ -16,6 +13,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getDefaultConfigPath, removeConfigFile } from '../config/store.mjs';
 import { ATELIER_BINDING_NAME, DESTROY_EXPRESSION } from './bundle-builder.mjs';
 import { connectToPageTarget, listPageTargets, normalizeLoopbackUrl } from './cdp-client.mjs';
@@ -28,1451 +26,679 @@ export const MACOS_LAUNCH_AGENT_LABEL = 'com.antigravity.atelier';
 export const MACOS_LAUNCH_AGENT_NAME = 'com.antigravity.atelier.plist';
 export const MACOS_LAUNCHER_APP_NAME = 'Antigravity Atelier.app';
 
-function escapeXml(value) {
-  return String(value ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&apos;');
+const LNK_HEADER_SIZE = 0x4c;
+const LNK_CLSID = Buffer.from([0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const LNK_SW_SHOWMINNOACTIVE = 7;
+const LNK_ENV_BLOCK_SIZE = 0x314;
+const LNK_ENV_BLOCK_SIG = 0xa0000001;
+const LNK = {
+  TARGET_ID_LIST: 0x001, LINK_INFO: 0x002, NAME: 0x004, RELATIVE_PATH: 0x008,
+  WORKING_DIR: 0x010, ARGUMENTS: 0x020, ICON_LOCATION: 0x040, IS_UNICODE: 0x080,
+  FORCE_NO_LINK_TRACK: 0x100, HAS_EXP_STRING: 0x200
+};
+
+const XML_ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' };
+const XML_UNESC = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" };
+const escapeXml = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => XML_ESC[c]);
+const unescapeXml = (v) => String(v ?? '').replace(/&(?:amp|lt|gt|quot|apos);/g, (m) => XML_UNESC[m]);
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const trimmed = (v) => (typeof v === 'string' && v.trim() ? v.trim() : '');
+const geminiConfigPath = (opts, ...parts) => path.join(opts?.homeDir || os.homedir(), '.gemini', 'config', ...parts);
+
+export const formatError = (err) => (err instanceof Error ? err.message : String(err));
+export const escapePosixSingleQuoted = (v) => `'${String(v ?? '').replaceAll("'", "'\\''")}'`;
+export const getDefaultPluginDir = (options = {}) => geminiConfigPath(options, 'plugins', 'antigravity-atelier');
+export const getDefaultLockFilePath = (options = {}) => geminiConfigPath(options, 'antigravity-atelier-watch.lock.json');
+export const getDefaultWatchLogPath = (options = {}) => geminiConfigPath(options, 'antigravity-atelier-watch.log');
+
+export function resolveConfigPath(options = {}) {
+  if (options.configPath) return options.configPath;
+  return options.homeDir ? geminiConfigPath(options, 'antigravity-atelier.json') : getDefaultConfigPath();
 }
 
-function unescapeXml(value) {
-  return String(value ?? '')
-    .replaceAll('&apos;', "'")
-    .replaceAll('&quot;', '"')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&lt;', '<')
-    .replaceAll('&amp;', '&');
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
 }
 
-function escapePosixSingleQuoted(value) {
-  return `'${String(value ?? '').replaceAll("'", "'\\''")}'`;
+export function parseCliFlags(argv = process.argv.slice(2), defaults = {}, map = {}, parsePort = (v) => v) {
+  const out = { ...defaults };
+  for (const arg of argv) {
+    if (arg === '--help' || arg === '-h') out.help = true;
+    else if (arg === '--json' && 'json' in out) out.json = true;
+    else if ((arg === '--dry-run' || arg === '-n') && 'dryRun' in out) out.dryRun = true;
+    else if (arg.startsWith('--port=') && 'port' in out) {
+      const val = parsePort(arg.slice(7));
+      if (val !== undefined) out.port = val;
+    } else if (Object.hasOwn(map, arg)) {
+      const [key, val] = map[arg];
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function runCliIfMain(metaUrl, runFn, errorPrefix) {
+  if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(metaUrl))) {
+    runFn().catch((err) => {
+      process.stderr.write(`${errorPrefix}: ${formatError(err)}\n`);
+      process.exitCode = 1;
+    });
+  }
+}
+
+export function buildPosixNodeScript(nodePath, bodyLines, pathSuffix = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin') {
+  const nodeDir = path.posix.dirname(String(nodePath).replaceAll('\\', '/'));
+  return [
+    '#!/bin/sh',
+    'set -eu',
+    `export PATH=${escapePosixSingleQuoted(`${nodeDir}:${pathSuffix}`)}:"$PATH"`,
+    `NODE_BIN=${escapePosixSingleQuoted(nodePath)}`,
+    'if [ ! -x "$NODE_BIN" ]; then',
+    '  NODE_BIN="$(command -v node || true)"',
+    'fi',
+    ...bodyLines,
+    ''
+  ].join('\n');
+}
+
+async function unlinkIfExists(filePath) {
+  try {
+    await fs.unlink(filePath);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+function writeU32s(buf, pairs) {
+  for (const [offset, value] of pairs) buf.writeUInt32LE(value >>> 0, offset);
+  return buf;
+}
+
+function resolveWindowsAppData(options, homeDir, env) {
+  return options.homeDir && !options.env?.APPDATA
+    ? path.join(homeDir, 'AppData', 'Roaming')
+    : env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+}
+
+function resolvePluginScriptPaths(options) {
+  const pluginDir = path.resolve(options.pluginDir || getDefaultPluginDir(options));
+  const startScriptPath = path.resolve(options.startScriptPath || path.join(pluginDir, 'src', 'cli', 'start.mjs'));
+  const nodePath = path.resolve(options.nodePath || process.execPath);
+  return { pluginDir, startScriptPath, nodePath };
 }
 
 function runLaunchctl(args, timeoutMs = 4000) {
   return new Promise((resolve) => {
     try {
-      execFile('/bin/launchctl', args, { timeout: timeoutMs }, (err) => {
-        resolve(!err);
-      });
+      execFile('/bin/launchctl', args, { timeout: timeoutMs }, (err) => resolve(!err));
     } catch {
       resolve(false);
     }
   });
 }
 
-function shouldSyncRealMacLaunchd(options, platform, isMacPlist, dryRun) {
-  if (dryRun || !isMacPlist) return false;
-  if (process.platform !== 'darwin' || platform !== 'darwin') return false;
-  if (options.startupDir || options.startupShortcutPath) return false;
-  const homeDir = options.homeDir || os.homedir();
-  if (path.resolve(homeDir) !== path.resolve(os.homedir())) return false;
-  return typeof process.getuid === 'function';
+async function syncMacLaunchd(options, platform, isMacPlist, dryRun, action, plistPath) {
+  if (dryRun || !isMacPlist || process.platform !== 'darwin' || platform !== 'darwin') return;
+  if (options.startupDir || options.startupShortcutPath || typeof process.getuid !== 'function') return;
+  if (path.resolve(options.homeDir || os.homedir()) !== path.resolve(os.homedir())) return;
+  const domain = `gui/${process.getuid()}`;
+  const target = `${domain}/${MACOS_LAUNCH_AGENT_LABEL}`;
+  if (action === 'install') {
+    await runLaunchctl(['bootout', target]);
+    await runLaunchctl(['bootstrap', domain, plistPath]);
+  } else if (!(await runLaunchctl(['bootout', target]))) {
+    await runLaunchctl(['bootout', domain, plistPath]);
+  }
 }
 
-const LNK_HEADER_SIZE = 0x0000004c; // 76 bytes
-const LNK_CLSID = Buffer.from([
-  0x01, 0x14, 0x02, 0x00,
-  0x00, 0x00, 0x00, 0x00,
-  0xc0, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x46
-]);
-
-const LNK_FLAG_HAS_TARGET_ID_LIST = 0x00000001;
-const LNK_FLAG_HAS_LINK_INFO = 0x00000002;
-const LNK_FLAG_HAS_NAME = 0x00000004;
-const LNK_FLAG_HAS_RELATIVE_PATH = 0x00000008;
-const LNK_FLAG_HAS_WORKING_DIR = 0x00000010;
-const LNK_FLAG_HAS_ARGUMENTS = 0x00000020;
-const LNK_FLAG_HAS_ICON_LOCATION = 0x00000040;
-const LNK_FLAG_IS_UNICODE = 0x00000080;
-const LNK_FLAG_FORCE_NO_LINK_TRACK = 0x00000100;
-const LNK_FLAG_HAS_EXP_STRING = 0x00000200;
-
-const LNK_SW_SHOWMINNOACTIVE = 0x00000007;
-const LNK_ENV_BLOCK_SIZE = 0x00000314; // 788 bytes
-const LNK_ENV_BLOCK_SIG = 0xa0000001;
-
-/**
- * Returns the default plugin install directory (~/.gemini/config/plugins/antigravity-atelier).
- * @param {{ homeDir?: string }} [options]
- * @returns {string}
- */
-export function getDefaultPluginDir(options = {}) {
-  const homeDir = options.homeDir || os.homedir();
-  return path.join(homeDir, '.gemini', 'config', 'plugins', 'antigravity-atelier');
+function renderPlistEntries(entries, indent = '  ') {
+  const lines = [];
+  for (const [key, val] of entries) {
+    if (val == null || val === '') continue;
+    lines.push(`${indent}<key>${key}</key>`);
+    if (typeof val === 'boolean') lines.push(`${indent}<${val}/>`);
+    else if (Array.isArray(val)) {
+      lines.push(`${indent}<array>`, ...val.map((v) => `${indent}  <string>${escapeXml(v)}</string>`), `${indent}</array>`);
+    } else if (typeof val === 'object') {
+      lines.push(`${indent}<dict>`, ...renderPlistEntries(Object.entries(val), `${indent}  `), `${indent}</dict>`);
+    } else {
+      lines.push(`${indent}<string>${escapeXml(val)}</string>`);
+    }
+  }
+  return lines;
 }
 
-/**
- * Returns the default watcher PID lock file path (~/.gemini/config/antigravity-atelier-watch.lock.json).
- * @param {{ homeDir?: string }} [options]
- * @returns {string}
- */
-export function getDefaultLockFilePath(options = {}) {
-  const homeDir = options.homeDir || os.homedir();
-  return path.join(homeDir, '.gemini', 'config', 'antigravity-atelier-watch.lock.json');
-}
+const buildXmlPlist = (entries) =>
+  ['<?xml version="1.0" encoding="UTF-8"?>', '<plist version="1.0">', '<dict>', ...renderPlistEntries(entries), '</dict>', '</plist>', ''].join('\n');
 
-/**
- * Returns the default background watcher log path (~/.gemini/config/antigravity-atelier-watch.log).
- * @param {{ homeDir?: string }} [options]
- * @returns {string}
- */
-export function getDefaultWatchLogPath(options = {}) {
-  const homeDir = options.homeDir || os.homedir();
-  return path.join(homeDir, '.gemini', 'config', 'antigravity-atelier-watch.log');
-}
+/* -------------------------------------------------------------------------- */
+/* Debug-Flag Argument Helpers & Binary [MS-SHLLINK] .lnk Engine              */
+/* -------------------------------------------------------------------------- */
 
-/**
- * Escapes regex metacharacters in a literal string.
- * @param {string} text
- * @returns {string}
- */
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/**
- * Appends --remote-debugging-port=0 cleanly to a command-line arguments string
- * if no --remote-debugging-port flag is already present.
- * @param {string | null | undefined} rawArgs
- * @param {string} [flag]
- * @returns {string}
- */
 export function addDebugFlagToArgs(rawArgs, flag = REMOTE_DEBUG_FLAG) {
   const current = typeof rawArgs === 'string' ? rawArgs.trim() : '';
-  const targetFlag = typeof flag === 'string' && flag.trim() ? flag.trim() : REMOTE_DEBUG_FLAG;
-
-  const existingPortRe = /(?:^|\s)"?--remote-debugging-port(?:=\S+?)?"?(?=\s|$)/i;
-  const exactFlagRe = new RegExp(`(?:^|\\s)"?${escapeRegExp(targetFlag)}"?(?=\\s|$)`, 'i');
-
-  if (exactFlagRe.test(current) || existingPortRe.test(current)) {
-    return current;
-  }
-
-  return current.length > 0 ? `${current} ${targetFlag}` : targetFlag;
+  const targetFlag = trimmed(flag) || REMOTE_DEBUG_FLAG;
+  const existingRe = /(?:^|\s)"?--remote-debugging-port(?:=\S+?)?"?(?=\s|$)/i;
+  const exactRe = new RegExp(`(?:^|\\s)"?${escapeRegExp(targetFlag)}"?(?=\\s|$)`, 'i');
+  if (exactRe.test(current) || existingRe.test(current)) return current;
+  return current ? `${current} ${targetFlag}` : targetFlag;
 }
 
-/**
- * Cleanly strips --remote-debugging-port=0 from a command-line arguments string
- * while preserving all other arguments in their original order.
- * @param {string | null | undefined} rawArgs
- * @param {string} [flag]
- * @returns {string}
- */
 export function stripDebugFlagFromArgs(rawArgs, flag = REMOTE_DEBUG_FLAG) {
-  if (typeof rawArgs !== 'string' || rawArgs.length === 0) {
-    return '';
-  }
-  const targetFlag = typeof flag === 'string' && flag.trim() ? flag.trim() : REMOTE_DEBUG_FLAG;
-  const quotedTarget = `"${targetFlag}"`;
-
-  const tokens = rawArgs
-    .trim()
-    .split(/\s+/)
-    .filter(
-      (tok) =>
-        tok.length > 0 &&
-        tok.toLowerCase() !== targetFlag.toLowerCase() &&
-        tok.toLowerCase() !== quotedTarget.toLowerCase()
-    );
-
-  return tokens.join(' ');
+  if (typeof rawArgs !== 'string' || !rawArgs) return '';
+  const target = (trimmed(flag) || REMOTE_DEBUG_FLAG).toLowerCase();
+  const quoted = `"${target}"`;
+  return rawArgs.trim().split(/\s+/).filter((t) => t && t.toLowerCase() !== target && t.toLowerCase() !== quoted).join(' ');
 }
 
-/**
- * Reads a null-terminated ANSI or UTF-16LE string safely inside a slice.
- * @param {Buffer} slice
- * @param {number} relOffset
- * @param {boolean} unicode
- * @returns {string}
- */
 function readNullTerminatedInSlice(slice, relOffset, unicode) {
-  if (!Number.isInteger(relOffset) || relOffset < 0 || relOffset >= slice.length) {
-    return '';
-  }
+  if (!Number.isInteger(relOffset) || relOffset < 0 || relOffset >= slice.length) return '';
+  let end = relOffset;
   if (unicode) {
-    let end = relOffset;
-    while (end + 1 < slice.length) {
-      if (slice[end] === 0 && slice[end + 1] === 0) break;
-      end += 2;
-    }
+    while (end + 1 < slice.length && !(slice[end] === 0 && slice[end + 1] === 0)) end += 2;
     return slice.subarray(relOffset, end).toString('utf16le');
   }
-  let end = relOffset;
-  while (end < slice.length && slice[end] !== 0) {
-    end += 1;
-  }
+  while (end < slice.length && slice[end] !== 0) end += 1;
   return slice.subarray(relOffset, end).toString('latin1');
 }
 
-/**
- * Encodes a CountedString entry according to [MS-SHLLINK] section 2.4.
- * @param {string} value
- * @param {boolean} isUnicode
- * @returns {Buffer}
- */
 function encodeCountedString(value, isUnicode) {
   const strBuf = Buffer.from(value, isUnicode ? 'utf16le' : 'latin1');
   const charCount = isUnicode ? strBuf.length / 2 : strBuf.length;
-  if (charCount > 0xffff) {
-    throw new Error(`Shortcut string exceeds maximum 65535 characters (${charCount})`);
-  }
+  if (charCount > 0xffff) throw new Error(`Shortcut string exceeds maximum 65535 characters (${charCount})`);
   const countBuf = Buffer.allocUnsafe(2);
   countBuf.writeUInt16LE(charCount, 0);
   return Buffer.concat([countBuf, strBuf]);
 }
 
-/**
- * Parses a Windows Shell Link (.lnk) binary buffer according to [MS-SHLLINK].
- * @param {Buffer | Uint8Array} inputBuffer
- * @returns {{
- *   isValid: boolean,
- *   reason?: string,
- *   flags?: number,
- *   isUnicode?: boolean,
- *   name?: string | null,
- *   relativePath?: string | null,
- *   workingDir?: string | null,
- *   arguments?: string | null,
- *   iconLocation?: string | null,
- *   localBasePath?: string | null,
- *   argsSlotOffset?: number,
- *   afterArgsSlotOffset?: number
- * }}
- */
-export function parseLnkBuffer(inputBuffer) {
-  if (!inputBuffer || !(inputBuffer instanceof Uint8Array)) {
-    return { isValid: false, reason: 'Input is not a Buffer or Uint8Array' };
-  }
+function buildLnkHeader(flags, showCommand) {
+  const header = Buffer.alloc(LNK_HEADER_SIZE, 0);
+  LNK_CLSID.copy(header, 4);
+  return writeU32s(header, [[0, LNK_HEADER_SIZE], [20, flags], [60, showCommand]]);
+}
 
-  const buf = Buffer.isBuffer(inputBuffer) ? inputBuffer : Buffer.from(inputBuffer);
-  if (buf.length < LNK_HEADER_SIZE) {
-    return { isValid: false, reason: 'Buffer shorter than 76-byte ShellLinkHeader' };
+function encodeLnkStringData(entries, baseFlags, isUnicode) {
+  let flags = baseFlags;
+  const chunks = [];
+  for (const [bit, value] of entries) {
+    if (typeof value === 'string' && value.length > 0) {
+      flags |= bit;
+      chunks.push(encodeCountedString(value, isUnicode));
+    }
   }
+  return { flags, chunks };
+}
+
+export function parseLnkBuffer(inputBuffer) {
+  const fail = (reason) => ({ isValid: false, reason });
+  if (!inputBuffer || !(inputBuffer instanceof Uint8Array)) return fail('Input is not a Buffer or Uint8Array');
+  const buf = Buffer.isBuffer(inputBuffer) ? inputBuffer : Buffer.from(inputBuffer);
+  if (buf.length < LNK_HEADER_SIZE) return fail('Buffer shorter than 76-byte ShellLinkHeader');
 
   const headerSize = buf.readUInt32LE(0);
-  if (headerSize !== LNK_HEADER_SIZE) {
-    return { isValid: false, reason: `Unexpected ShellLinkHeader size 0x${headerSize.toString(16)}` };
-  }
-
-  if (Buffer.compare(buf.subarray(4, 20), LNK_CLSID) !== 0) {
-    return { isValid: false, reason: 'Invalid ShellLink CLSID' };
-  }
+  if (headerSize !== LNK_HEADER_SIZE) return fail(`Unexpected ShellLinkHeader size 0x${headerSize.toString(16)}`);
+  if (Buffer.compare(buf.subarray(4, 20), LNK_CLSID) !== 0) return fail('Invalid ShellLink CLSID');
 
   const flags = buf.readUInt32LE(20);
-  const isUnicode = (flags & LNK_FLAG_IS_UNICODE) !== 0;
+  const isUnicode = (flags & LNK.IS_UNICODE) !== 0;
   let offset = LNK_HEADER_SIZE;
 
-  // 1. Optional LinkTargetIDList
-  if ((flags & LNK_FLAG_HAS_TARGET_ID_LIST) !== 0) {
-    if (offset + 2 > buf.length) {
-      return { isValid: false, reason: 'Truncated LinkTargetIDList size' };
-    }
-    const idListSize = buf.readUInt16LE(offset);
-    offset += 2 + idListSize;
-    if (offset > buf.length) {
-      return { isValid: false, reason: 'Truncated LinkTargetIDList body' };
-    }
+  if (flags & LNK.TARGET_ID_LIST) {
+    if (offset + 2 > buf.length) return fail('Truncated LinkTargetIDList size');
+    offset += 2 + buf.readUInt16LE(offset);
+    if (offset > buf.length) return fail('Truncated LinkTargetIDList body');
   }
 
-  // 2. Optional LinkInfo
   let localBasePath = null;
-  if ((flags & LNK_FLAG_HAS_LINK_INFO) !== 0) {
-    if (offset + 4 > buf.length) {
-      return { isValid: false, reason: 'Truncated LinkInfoSize' };
-    }
+  if (flags & LNK.LINK_INFO) {
+    if (offset + 4 > buf.length) return fail('Truncated LinkInfoSize');
     const linkInfoSize = buf.readUInt32LE(offset);
-    if (linkInfoSize < 4 || offset + linkInfoSize > buf.length) {
-      return { isValid: false, reason: 'Invalid LinkInfoSize bounds' };
-    }
-
+    if (linkInfoSize < 4 || offset + linkInfoSize > buf.length) return fail('Invalid LinkInfoSize bounds');
     if (linkInfoSize >= 0x1c) {
-      const linkInfoSlice = buf.subarray(offset, offset + linkInfoSize);
-      const linkInfoHeaderSize = linkInfoSlice.readUInt32LE(4);
-      const linkInfoFlags = linkInfoSlice.readUInt32LE(8);
-      // VolumeIDAndLocalBasePath = 0x01
-      if ((linkInfoFlags & 0x01) !== 0) {
-        if (linkInfoHeaderSize >= 0x24 && linkInfoSize >= 0x24) {
-          const uniOff = linkInfoSlice.readUInt32LE(28);
-          if (uniOff > 0 && uniOff < linkInfoSize) {
-            localBasePath = readNullTerminatedInSlice(linkInfoSlice, uniOff, true) || null;
-          }
+      const slice = buf.subarray(offset, offset + linkInfoSize);
+      if (slice.readUInt32LE(8) & 1) {
+        if (slice.readUInt32LE(4) >= 0x24 && linkInfoSize >= 0x24) {
+          const uniOff = slice.readUInt32LE(28);
+          if (uniOff > 0 && uniOff < linkInfoSize) localBasePath = readNullTerminatedInSlice(slice, uniOff, true) || null;
         }
         if (!localBasePath) {
-          const ansiOff = linkInfoSlice.readUInt32LE(16);
-          if (ansiOff > 0 && ansiOff < linkInfoSize) {
-            localBasePath = readNullTerminatedInSlice(linkInfoSlice, ansiOff, false) || null;
-          }
+          const ansiOff = slice.readUInt32LE(16);
+          if (ansiOff > 0 && ansiOff < linkInfoSize) localBasePath = readNullTerminatedInSlice(slice, ansiOff, false) || null;
         }
       }
     }
-
     offset += linkInfoSize;
   }
 
-  function readCounted(bit) {
-    if ((flags & bit) === 0) {
-      return null;
-    }
-    if (offset + 2 > buf.length) {
-      throw new Error('Truncated StringData CountCharacters');
-    }
-    const countChars = buf.readUInt16LE(offset);
+  const readCounted = (bit) => {
+    if (!(flags & bit)) return null;
+    if (offset + 2 > buf.length) throw new Error('Truncated StringData CountCharacters');
+    const byteLength = buf.readUInt16LE(offset) * (isUnicode ? 2 : 1);
     offset += 2;
-    const byteLength = isUnicode ? countChars * 2 : countChars;
-    if (offset + byteLength > buf.length) {
-      throw new Error('Truncated StringData payload');
-    }
-    const value = buf
-      .subarray(offset, offset + byteLength)
-      .toString(isUnicode ? 'utf16le' : 'latin1');
+    if (offset + byteLength > buf.length) throw new Error('Truncated StringData payload');
+    const value = buf.subarray(offset, offset + byteLength).toString(isUnicode ? 'utf16le' : 'latin1');
     offset += byteLength;
     return value;
-  }
+  };
 
   try {
-    const name = readCounted(LNK_FLAG_HAS_NAME);
-    const relativePath = readCounted(LNK_FLAG_HAS_RELATIVE_PATH);
-    const workingDir = readCounted(LNK_FLAG_HAS_WORKING_DIR);
-
+    const name = readCounted(LNK.NAME);
+    const relativePath = readCounted(LNK.RELATIVE_PATH);
+    const workingDir = readCounted(LNK.WORKING_DIR);
     const argsSlotOffset = offset;
-    const args = readCounted(LNK_FLAG_HAS_ARGUMENTS);
+    const args = readCounted(LNK.ARGUMENTS);
     const afterArgsSlotOffset = offset;
-
-    const iconLocation = readCounted(LNK_FLAG_HAS_ICON_LOCATION);
-
+    const iconLocation = readCounted(LNK.ICON_LOCATION);
     return {
-      isValid: true,
-      flags,
-      isUnicode,
-      name,
-      relativePath,
-      workingDir,
-      arguments: args,
-      iconLocation,
-      localBasePath,
-      argsSlotOffset,
-      afterArgsSlotOffset
+      isValid: true, flags, isUnicode, name, relativePath, workingDir,
+      arguments: args, iconLocation, localBasePath, argsSlotOffset, afterArgsSlotOffset
     };
   } catch (err) {
-    return {
-      isValid: false,
-      reason: err instanceof Error ? err.message : 'Malformed StringData'
-    };
+    return fail(err instanceof Error ? err.message : 'Malformed StringData');
   }
 }
 
-/**
- * Constructs a valid [MS-SHLLINK] binary .lnk Buffer in memory (for tests & fixtures).
- * @param {{
- *   name?: string | null,
- *   relativePath?: string | null,
- *   workingDir?: string | null,
- *   arguments?: string | null,
- *   iconLocation?: string | null,
- *   isUnicode?: boolean,
- *   extraData?: Buffer
- * }} [options]
- * @returns {Buffer}
- */
 export function createMockLnkBuffer(options = {}) {
   const isUnicode = options.isUnicode !== false;
-  const name = options.name !== undefined ? options.name : 'Antigravity';
-  const relativePath =
-    options.relativePath !== undefined
-      ? options.relativePath
-      : '..\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe';
-  const workingDir =
-    options.workingDir !== undefined
-      ? options.workingDir
-      : 'C:\\Users\\User\\AppData\\Local\\Programs\\antigravity';
-  const args = options.arguments !== undefined ? options.arguments : null;
-  const iconLocation =
-    options.iconLocation !== undefined
-      ? options.iconLocation
-      : 'C:\\Users\\User\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe';
-
-  let flags = isUnicode ? LNK_FLAG_IS_UNICODE : 0;
-  const stringChunks = [];
-
-  if (typeof name === 'string' && name.length > 0) {
-    flags |= LNK_FLAG_HAS_NAME;
-    stringChunks.push(encodeCountedString(name, isUnicode));
-  }
-  if (typeof relativePath === 'string' && relativePath.length > 0) {
-    flags |= LNK_FLAG_HAS_RELATIVE_PATH;
-    stringChunks.push(encodeCountedString(relativePath, isUnicode));
-  }
-  if (typeof workingDir === 'string' && workingDir.length > 0) {
-    flags |= LNK_FLAG_HAS_WORKING_DIR;
-    stringChunks.push(encodeCountedString(workingDir, isUnicode));
-  }
-  if (typeof args === 'string' && args.length > 0) {
-    flags |= LNK_FLAG_HAS_ARGUMENTS;
-    stringChunks.push(encodeCountedString(args, isUnicode));
-  }
-  if (typeof iconLocation === 'string' && iconLocation.length > 0) {
-    flags |= LNK_FLAG_HAS_ICON_LOCATION;
-    stringChunks.push(encodeCountedString(iconLocation, isUnicode));
-  }
-
-  const header = Buffer.alloc(LNK_HEADER_SIZE, 0);
-  header.writeUInt32LE(LNK_HEADER_SIZE, 0);
-  LNK_CLSID.copy(header, 4);
-  header.writeUInt32LE(flags >>> 0, 20);
-  header.writeUInt32LE(0x00000001, 60); // SW_SHOWNORMAL
-
-  const terminalBlock = Buffer.isBuffer(options.extraData)
-    ? options.extraData
-    : Buffer.alloc(4, 0); // 4-byte zero TerminalBlock
-
-  return Buffer.concat([header, ...stringChunks, terminalBlock]);
+  const pick = (k, def) => (options[k] !== undefined ? options[k] : def);
+  const { flags, chunks } = encodeLnkStringData(
+    [
+      [LNK.NAME, pick('name', 'Antigravity')],
+      [LNK.RELATIVE_PATH, pick('relativePath', '..\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe')],
+      [LNK.WORKING_DIR, pick('workingDir', 'C:\\Users\\User\\AppData\\Local\\Programs\\antigravity')],
+      [LNK.ARGUMENTS, pick('arguments', null)],
+      [LNK.ICON_LOCATION, pick('iconLocation', 'C:\\Users\\User\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe')]
+    ],
+    isUnicode ? LNK.IS_UNICODE : 0,
+    isUnicode
+  );
+  const terminalBlock = Buffer.isBuffer(options.extraData) ? options.extraData : Buffer.alloc(4, 0);
+  return Buffer.concat([buildLnkHeader(flags, 1), ...chunks, terminalBlock]);
 }
 
 export const buildLnkBuffer = createMockLnkBuffer;
 
-/**
- * Losslessly updates COMMAND_LINE_ARGUMENTS inside a binary .lnk Buffer,
- * preserving LinkTargetIDList, LinkInfo, other StringData, and ExtraData blocks byte-for-byte.
- * @param {Buffer | Uint8Array} inputBuffer
- * @param {string | null | ((currentArgs: string) => string)} transformOrNextArgs
- * @returns {{ buffer: Buffer, changed: boolean, previousArgs: string, nextArgs: string }}
- */
 export function updateLnkArguments(inputBuffer, transformOrNextArgs) {
   const original = Buffer.isBuffer(inputBuffer) ? inputBuffer : Buffer.from(inputBuffer);
   const parsed = parseLnkBuffer(original);
-  if (!parsed.isValid) {
-    throw new Error(`Invalid Windows .lnk shortcut buffer: ${parsed.reason || 'unknown error'}`);
-  }
+  if (!parsed.isValid) throw new Error(`Invalid Windows .lnk shortcut buffer: ${parsed.reason || 'unknown error'}`);
 
   const previousArgs = typeof parsed.arguments === 'string' ? parsed.arguments : '';
-  const rawNext =
-    typeof transformOrNextArgs === 'function'
-      ? transformOrNextArgs(previousArgs)
-      : transformOrNextArgs ?? '';
+  const rawNext = typeof transformOrNextArgs === 'function' ? transformOrNextArgs(previousArgs) : transformOrNextArgs ?? '';
   const nextArgs = typeof rawNext === 'string' ? rawNext.trim() : '';
-
-  const hadArgsFlag = (parsed.flags & LNK_FLAG_HAS_ARGUMENTS) !== 0;
+  const hadArgsFlag = (parsed.flags & LNK.ARGUMENTS) !== 0;
   const shouldHaveArgsFlag = nextArgs.length > 0;
-
   if (previousArgs === nextArgs && hadArgsFlag === shouldHaveArgsFlag) {
-    return {
-      buffer: Buffer.from(original),
-      changed: false,
-      previousArgs,
-      nextArgs
-    };
+    return { buffer: Buffer.from(original), changed: false, previousArgs, nextArgs };
   }
 
   const prefix = Buffer.from(original.subarray(0, parsed.argsSlotOffset));
-  const nextFlags = shouldHaveArgsFlag
-    ? (parsed.flags | LNK_FLAG_HAS_ARGUMENTS) >>> 0
-    : (parsed.flags & ~LNK_FLAG_HAS_ARGUMENTS) >>> 0;
+  const nextFlags = shouldHaveArgsFlag ? (parsed.flags | LNK.ARGUMENTS) >>> 0 : (parsed.flags & ~LNK.ARGUMENTS) >>> 0;
   prefix.writeUInt32LE(nextFlags, 20);
-
-  const encodedArgs = shouldHaveArgsFlag
-    ? encodeCountedString(nextArgs, parsed.isUnicode)
-    : Buffer.alloc(0);
-
-  const suffix = original.subarray(parsed.afterArgsSlotOffset);
-  const updated = Buffer.concat([prefix, encodedArgs, suffix]);
-
+  const encodedArgs = shouldHaveArgsFlag ? encodeCountedString(nextArgs, parsed.isUnicode) : Buffer.alloc(0);
   return {
-    buffer: updated,
-    changed: true,
-    previousArgs,
-    nextArgs
+    buffer: Buffer.concat([prefix, encodedArgs, original.subarray(parsed.afterArgsSlotOffset)]),
+    changed: true, previousArgs, nextArgs
   };
 }
 
-/**
- * Losslessly adds --remote-debugging-port=0 to a binary .lnk Buffer.
- * @param {Buffer | Uint8Array} inputBuffer
- * @param {string} [flag]
- * @returns {{ buffer: Buffer, changed: boolean, previousArgs: string, nextArgs: string }}
- */
-export function addDebugFlagToLnkBuffer(inputBuffer, flag = REMOTE_DEBUG_FLAG) {
-  return updateLnkArguments(inputBuffer, (curr) => addDebugFlagToArgs(curr, flag));
-}
+export const addDebugFlagToLnkBuffer = (inputBuffer, flag = REMOTE_DEBUG_FLAG) =>
+  updateLnkArguments(inputBuffer, (curr) => addDebugFlagToArgs(curr, flag));
 
-/**
- * Losslessly strips --remote-debugging-port=0 from a binary .lnk Buffer.
- * If the shortcut originally had no arguments, clears HasArguments so the buffer
- * returns bit-for-bit to its original state.
- * @param {Buffer | Uint8Array} inputBuffer
- * @param {string} [flag]
- * @returns {{ buffer: Buffer, changed: boolean, previousArgs: string, nextArgs: string }}
- */
-export function stripDebugFlagFromLnkBuffer(inputBuffer, flag = REMOTE_DEBUG_FLAG) {
-  return updateLnkArguments(inputBuffer, (curr) => stripDebugFlagFromArgs(curr, flag));
-}
+export const stripDebugFlagFromLnkBuffer = (inputBuffer, flag = REMOTE_DEBUG_FLAG) =>
+  updateLnkArguments(inputBuffer, (curr) => stripDebugFlagFromArgs(curr, flag));
 
-/**
- * Returns the default auto-start entry path for Atelier:
- *   - Windows (win32): %APPDATA%\...\Startup\Antigravity Atelier.lnk
- *   - macOS (darwin):  ~/Library/LaunchAgents/com.antigravity.atelier.plist
- * Returns null on other platforms unless startupShortcutPath or startupDir is provided.
- * @param {{ platform?: string, homeDir?: string, env?: Record<string, string | undefined>, startupDir?: string, startupShortcutPath?: string }} [options]
- * @returns {string | null}
- */
-export function getDefaultStartupShortcutPath(options = {}) {
-  const platform = options.platform || process.platform;
-  if (typeof options.startupShortcutPath === 'string' && options.startupShortcutPath.trim()) {
-    return path.resolve(options.startupShortcutPath.trim());
-  }
-  if (typeof options.startupDir === 'string' && options.startupDir.trim()) {
-    const fileName = platform === 'darwin' ? MACOS_LAUNCH_AGENT_NAME : STARTUP_SHORTCUT_NAME;
-    return path.join(path.resolve(options.startupDir.trim()), fileName);
-  }
-  const homeDir = options.homeDir || os.homedir();
-  const env = options.env || process.env;
-
-  if (platform === 'darwin') {
-    return path.join(homeDir, 'Library', 'LaunchAgents', MACOS_LAUNCH_AGENT_NAME);
-  }
-  if (platform !== 'win32') {
-    return null;
-  }
-
-  const appData =
-    options.homeDir && !options.env?.APPDATA
-      ? path.join(homeDir, 'AppData', 'Roaming')
-      : env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
-
-  return path.join(
-    appData,
-    'Microsoft',
-    'Windows',
-    'Start Menu',
-    'Programs',
-    'Startup',
-    STARTUP_SHORTCUT_NAME
-  );
-}
-
-/**
- * Builds a clean Apple XML LaunchAgent plist for macOS sign-in auto-start.
- * Uses pure XML <plist version="1.0"> with zero external DTD URLs.
- * @param {{
- *   label?: string,
- *   nodePath: string,
- *   startScriptPath: string,
- *   workingDir?: string,
- *   logPath?: string,
- *   envPath?: string
- * }} options
- * @returns {string}
- */
-export function createMacLaunchAgentPlist(options) {
-  const label = String(options?.label || MACOS_LAUNCH_AGENT_LABEL).trim();
-  const nodePath = String(options?.nodePath || '').trim();
-  const startScriptPath = String(options?.startScriptPath || '').trim();
-  if (!nodePath || !startScriptPath) {
-    throw new Error('createMacLaunchAgentPlist requires non-empty nodePath and startScriptPath');
-  }
-  const workingDir = String(options?.workingDir || path.dirname(startScriptPath));
-  const logPath = String(options?.logPath || '');
-  const nodeDir = path.posix.dirname(nodePath.replaceAll('\\', '/'));
-  const defaultPathParts = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
-  if (nodeDir && nodeDir !== '.' && !defaultPathParts.includes(nodeDir)) {
-    defaultPathParts.unshift(nodeDir);
-  }
-  const envPath = String(options?.envPath || defaultPathParts.join(':'));
-
-  const lines = [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<plist version="1.0">',
-    '<dict>',
-    '  <key>Label</key>',
-    `  <string>${escapeXml(label)}</string>`,
-    '  <key>ProgramArguments</key>',
-    '  <array>',
-    `    <string>${escapeXml(nodePath)}</string>`,
-    `    <string>${escapeXml(startScriptPath)}</string>`,
-    '  </array>',
-    '  <key>WorkingDirectory</key>',
-    `  <string>${escapeXml(workingDir)}</string>`,
-    '  <key>RunAtLoad</key>',
-    '  <true/>',
-    '  <key>EnvironmentVariables</key>',
-    '  <dict>',
-    '    <key>PATH</key>',
-    `    <string>${escapeXml(envPath)}</string>`,
-    '  </dict>'
-  ];
-
-  if (logPath) {
-    lines.push('  <key>StandardOutPath</key>');
-    lines.push(`  <string>${escapeXml(logPath)}</string>`);
-    lines.push('  <key>StandardErrorPath</key>');
-    lines.push(`  <string>${escapeXml(logPath)}</string>`);
-  }
-
-  lines.push('</dict>', '</plist>', '');
-  return lines.join('\n');
-}
-
-/**
- * Parses an Atelier macOS LaunchAgent XML plist string.
- * @param {string} rawText
- */
-export function parseMacLaunchAgentPlist(rawText) {
-  if (typeof rawText !== 'string' || !rawText.includes('<plist')) {
-    return {
-      isValid: false,
-      label: null,
-      programArguments: [],
-      targetPath: null,
-      arguments: null,
-      workingDir: null,
-      runAtLoad: false
-    };
-  }
-
-  const labelMatch = /<key>\s*Label\s*<\/key>\s*<string>([^<]+)<\/string>/i.exec(rawText);
-  const wdMatch = /<key>\s*WorkingDirectory\s*<\/key>\s*<string>([^<]+)<\/string>/i.exec(rawText);
-  const runAtLoad = /<key>\s*RunAtLoad\s*<\/key>\s*<true\s*\/>/i.test(rawText);
-  const progBlockMatch = /<key>\s*ProgramArguments\s*<\/key>\s*<array>([\s\S]*?)<\/array>/i.exec(rawText);
-  const programArguments = [];
-  if (progBlockMatch) {
-    const strRe = /<string>([^<]*)<\/string>/gi;
-    let m;
-    while ((m = strRe.exec(progBlockMatch[1])) !== null) {
-      programArguments.push(unescapeXml(m[1]));
-    }
-  }
-
-  const label = labelMatch ? unescapeXml(labelMatch[1]).trim() : null;
-  const workingDir = wdMatch ? unescapeXml(wdMatch[1]).trim() : null;
-  const targetPath = programArguments[0] || null;
-  const args = programArguments.length > 1 ? programArguments.slice(1).join(' ') : null;
-  const isValid = Boolean(label && targetPath && programArguments.length >= 2);
-
-  return {
-    isValid,
-    label,
-    programArguments,
-    targetPath,
-    arguments: args,
-    workingDir,
-    runAtLoad
-  };
-}
-
-/**
- * Returns the default macOS wrapper app bundle path (~/Applications/Antigravity Atelier.app).
- * Returns null on non-macOS platforms unless macLauncherAppPath is explicitly provided.
- * @param {{ platform?: string, homeDir?: string, macLauncherAppPath?: string }} [options]
- * @returns {string | null}
- */
-export function getDefaultMacLauncherAppPath(options = {}) {
-  if (typeof options.macLauncherAppPath === 'string' && options.macLauncherAppPath.trim()) {
-    return path.resolve(options.macLauncherAppPath.trim());
-  }
-  const platform = options.platform || process.platform;
-  if (platform !== 'darwin') {
-    return null;
-  }
-  const homeDir = options.homeDir || os.homedir();
-  return path.join(homeDir, 'Applications', MACOS_LAUNCHER_APP_NAME);
-}
-
-/**
- * Discovers an installed Antigravity.app bundle on macOS (read-only).
- * @param {{ platform?: string, homeDir?: string, antigravityAppPath?: string }} [options]
- * @returns {string | null}
- */
-export function discoverMacAntigravityApp(options = {}) {
-  if (typeof options.antigravityAppPath === 'string' && options.antigravityAppPath.trim()) {
-    const resolved = path.resolve(options.antigravityAppPath.trim());
-    return fsSync.existsSync(resolved) ? resolved : null;
-  }
-  const platform = options.platform || process.platform;
-  if (platform !== 'darwin') {
-    return null;
-  }
-  const homeDir = options.homeDir || os.homedir();
-  const candidates = [
-    '/Applications/Antigravity.app',
-    path.join(homeDir, 'Applications', 'Antigravity.app')
-  ];
-  for (const candidate of candidates) {
-    try {
-      if (fsSync.existsSync(candidate) && fsSync.statSync(candidate).isDirectory()) {
-        return candidate;
-      }
-    } catch {
-      // Ignore inaccessible directories.
-    }
-  }
-  return null;
-}
-
-/**
- * Builds the Info.plist for ~/Applications/Antigravity Atelier.app.
- * Sets LSUIElement=true so the wrapper itself does not leave a duplicate Dock icon.
- * @param {{ version?: string, iconFile?: string | null }} [options]
- * @returns {string}
- */
-export function createMacLauncherInfoPlist(options = {}) {
-  const version = String(options.version || '0.4.0');
-  const iconFile = typeof options.iconFile === 'string' && options.iconFile.trim() ? options.iconFile.trim() : null;
-  const lines = [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<plist version="1.0">',
-    '<dict>',
-    '  <key>CFBundleName</key>',
-    '  <string>Antigravity Atelier</string>',
-    '  <key>CFBundleDisplayName</key>',
-    '  <string>Antigravity Atelier</string>',
-    '  <key>CFBundleIdentifier</key>',
-    '  <string>com.antigravity.atelier.launcher</string>',
-    '  <key>CFBundleVersion</key>',
-    `  <string>${escapeXml(version)}</string>`,
-    '  <key>CFBundleShortVersionString</key>',
-    `  <string>${escapeXml(version)}</string>`,
-    '  <key>CFBundleExecutable</key>',
-    '  <string>launch</string>',
-    '  <key>CFBundlePackageType</key>',
-    '  <string>APPL</string>',
-    '  <key>LSMinimumSystemVersion</key>',
-    '  <string>12.0</string>',
-    '  <key>LSUIElement</key>',
-    '  <true/>'
-  ];
-  if (iconFile) {
-    lines.push('  <key>CFBundleIconFile</key>');
-    lines.push(`  <string>${escapeXml(iconFile)}</string>`);
-  }
-  lines.push('</dict>', '</plist>', '');
-  return lines.join('\n');
-}
-
-/**
- * Builds the POSIX /bin/sh executable launched by ~/Applications/Antigravity Atelier.app.
- * Starts the Atelier watcher and opens stock Antigravity.app with --remote-debugging-port=0
- * without ever modifying Antigravity.app or its code signature.
- * @param {{
- *   nodePath: string,
- *   startScriptPath: string,
- *   antigravityAppPath?: string | null,
- *   debugFlag?: string
- * }} options
- * @returns {string}
- */
-export function createMacLauncherScript(options) {
-  const nodePath = String(options?.nodePath || '/usr/local/bin/node');
-  const startScriptPath = String(options?.startScriptPath || '');
-  const debugFlag = String(options?.debugFlag || REMOTE_DEBUG_FLAG);
-  const preferredApp = typeof options?.antigravityAppPath === 'string' ? options.antigravityAppPath.trim() : '';
-  const nodeDir = path.posix.dirname(nodePath.replaceAll('\\', '/'));
-
-  const lines = [
-    '#!/bin/sh',
-    'set -eu',
-    `export PATH=${escapePosixSingleQuoted(`${nodeDir}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`)}:"$PATH"`,
-    `NODE_BIN=${escapePosixSingleQuoted(nodePath)}`,
-    'if [ ! -x "$NODE_BIN" ]; then',
-    '  NODE_BIN="$(command -v node || true)"',
-    'fi',
-    `START_SCRIPT=${escapePosixSingleQuoted(startScriptPath)}`,
-    'if [ -n "$NODE_BIN" ] && [ -f "$START_SCRIPT" ]; then',
-    '  "$NODE_BIN" "$START_SCRIPT" >/dev/null 2>&1 || true',
-    'fi',
-    ''
-  ];
-
-  if (preferredApp) {
-    lines.push(`TARGET_APP=${escapePosixSingleQuoted(preferredApp)}`);
-    lines.push('if [ ! -d "$TARGET_APP" ]; then');
-    lines.push('  TARGET_APP=""');
-    lines.push('fi');
-  } else {
-    lines.push('TARGET_APP=""');
-  }
-
-  lines.push(
-    'if [ -z "$TARGET_APP" ] && [ -d "/Applications/Antigravity.app" ]; then',
-    '  TARGET_APP="/Applications/Antigravity.app"',
-    'elif [ -z "$TARGET_APP" ] && [ -d "$HOME/Applications/Antigravity.app" ]; then',
-    '  TARGET_APP="$HOME/Applications/Antigravity.app"',
-    'elif [ -z "$TARGET_APP" ]; then',
-    '  TARGET_APP="Antigravity"',
-    'fi',
-    `exec /usr/bin/open -a "$TARGET_APP" --args ${escapePosixSingleQuoted(debugFlag)}`,
-    ''
-  );
-  return lines.join('\n');
-}
-
-/**
- * Inspects whether ~/Applications/Antigravity Atelier.app is installed on macOS.
- * @param {{ platform?: string, homeDir?: string, macLauncherAppPath?: string, antigravityAppPath?: string }} [options]
- */
-export async function getMacLauncherAppStatus(options = {}) {
-  const appPath = getDefaultMacLauncherAppPath(options);
-  if (!appPath) {
-    return {
-      supported: false,
-      installed: false,
-      path: null,
-      hasDebugFlag: false,
-      antigravityAppPath: null
-    };
-  }
-
-  const launchScriptPath = path.join(appPath, 'Contents', 'MacOS', 'launch');
-  const infoPlistPath = path.join(appPath, 'Contents', 'Info.plist');
-  const antigravityAppPath = discoverMacAntigravityApp(options);
-
-  try {
-    const scriptText = await fs.readFile(launchScriptPath, 'utf8');
-    const hasPlist = fsSync.existsSync(infoPlistPath);
-    const hasDebugFlag = scriptText.includes(REMOTE_DEBUG_FLAG);
-    return {
-      supported: true,
-      installed: Boolean(hasPlist && hasDebugFlag),
-      path: appPath,
-      hasDebugFlag,
-      antigravityAppPath
-    };
-  } catch {
-    return {
-      supported: true,
-      installed: false,
-      path: appPath,
-      hasDebugFlag: false,
-      antigravityAppPath
-    };
-  }
-}
-
-/**
- * Installs a lightweight, Gatekeeper-safe macOS launcher wrapper at
- * ~/Applications/Antigravity Atelier.app without touching /Applications/Antigravity.app.
- * @param {{
- *   pluginDir?: string,
- *   startScriptPath?: string,
- *   nodePath?: string,
- *   version?: string,
- *   platform?: string,
- *   homeDir?: string,
- *   macLauncherAppPath?: string,
- *   antigravityAppPath?: string,
- *   dryRun?: boolean
- * }} [options]
- */
-export async function installMacLauncherApp(options = {}) {
-  const dryRun = Boolean(options.dryRun);
-  const appPath = getDefaultMacLauncherAppPath(options);
-  if (!appPath) {
-    return {
-      supported: false,
-      installed: false,
-      wouldInstall: false,
-      dryRun,
-      path: null,
-      antigravityAppPath: null
-    };
-  }
-
-  const pluginDir = path.resolve(options.pluginDir || getDefaultPluginDir(options));
-  const startScriptPath = path.resolve(
-    options.startScriptPath || path.join(pluginDir, 'src', 'cli', 'start.mjs')
-  );
-  const nodePath = path.resolve(options.nodePath || process.execPath);
-  const antigravityAppPath = discoverMacAntigravityApp(options);
-
-  let iconFile = null;
-  let sourceIconPath = null;
-  if (antigravityAppPath) {
-    try {
-      const resDir = path.join(antigravityAppPath, 'Contents', 'Resources');
-      const entries = await fs.readdir(resDir);
-      const icns = entries.find((name) => name.toLowerCase().endsWith('.icns'));
-      if (icns) {
-        iconFile = icns;
-        sourceIconPath = path.join(resDir, icns);
-      }
-    } catch {
-      // Optional icon copy; proceed without icon if unavailable.
-    }
-  }
-
-  if (!dryRun) {
-    const macOsDir = path.join(appPath, 'Contents', 'MacOS');
-    const resourcesDir = path.join(appPath, 'Contents', 'Resources');
-    await fs.mkdir(macOsDir, { recursive: true, mode: 0o755 });
-    await fs.mkdir(resourcesDir, { recursive: true, mode: 0o755 });
-
-    if (sourceIconPath && iconFile) {
-      try {
-        await fs.copyFile(sourceIconPath, path.join(resourcesDir, iconFile));
-      } catch {
-        iconFile = null;
-      }
-    }
-
-    const plistContent = createMacLauncherInfoPlist({
-      version: options.version,
-      iconFile
-    });
-    const launchScript = createMacLauncherScript({
-      nodePath,
-      startScriptPath,
-      antigravityAppPath
-    });
-
-    const plistPath = path.join(appPath, 'Contents', 'Info.plist');
-    const launchPath = path.join(macOsDir, 'launch');
-    await fs.writeFile(plistPath, plistContent, { encoding: 'utf8', mode: 0o644 });
-    await fs.writeFile(launchPath, launchScript, { encoding: 'utf8', mode: 0o755 });
-    try {
-      await fs.chmod(launchPath, 0o755);
-    } catch {
-      // Ignore chmod on filesystems without POSIX exec bits.
-    }
-  }
-
-  return {
-    supported: true,
-    installed: !dryRun,
-    wouldInstall: dryRun,
-    dryRun,
-    path: appPath,
-    antigravityAppPath,
-    copiedIcon: Boolean(iconFile)
-  };
-}
-
-/**
- * Cleanly removes ~/Applications/Antigravity Atelier.app if present.
- * @param {{
- *   platform?: string,
- *   homeDir?: string,
- *   macLauncherAppPath?: string,
- *   allowCustomLauncherPath?: boolean,
- *   dryRun?: boolean
- * }} [options]
- */
-export async function removeMacLauncherApp(options = {}) {
-  const dryRun = Boolean(options.dryRun);
-  const appPath = getDefaultMacLauncherAppPath(options);
-  if (!appPath) {
-    return {
-      supported: false,
-      removed: false,
-      wouldRemove: false,
-      dryRun,
-      path: null
-    };
-  }
-
-  const baseName = path.basename(appPath);
-  if (baseName !== MACOS_LAUNCHER_APP_NAME && !options.allowCustomLauncherPath) {
-    throw new Error(
-      `Safety guard refused to remove unexpected macOS launcher app "${baseName}" (${appPath})`
-    );
-  }
-
-  const exists = fsSync.existsSync(appPath);
-  if (!exists) {
-    return {
-      supported: true,
-      removed: false,
-      wouldRemove: false,
-      dryRun,
-      path: appPath
-    };
-  }
-
-  if (!dryRun) {
-    await fs.rm(appPath, { recursive: true, force: true });
-  }
-
-  return {
-    supported: true,
-    removed: !dryRun,
-    wouldRemove: dryRun,
-    dryRun,
-    path: appPath
-  };
-}
-
-/**
- * Builds a minimal [MS-SHLLINK] LinkInfo structure (VolumeID + LocalBasePath ANSI & Unicode).
- * @param {string} targetPath
- * @returns {Buffer}
- */
 function buildLinkInfoBuffer(targetPath) {
-  const volumeId = Buffer.alloc(17, 0);
-  volumeId.writeUInt32LE(17, 0); // VolumeIDSize
-  volumeId.writeUInt32LE(3, 4); // DRIVE_FIXED
-  volumeId.writeUInt32LE(0, 8); // DriveSerialNumber
-  volumeId.writeUInt32LE(16, 12); // VolumeLabelOffset -> single null byte
-
+  const volumeId = writeU32s(Buffer.alloc(17, 0), [[0, 17], [4, 3], [12, 16]]);
   const ansiPath = Buffer.concat([Buffer.from(targetPath, 'latin1'), Buffer.from([0])]);
   const ansiSuffix = Buffer.from([0]);
   const uniPath = Buffer.concat([Buffer.from(targetPath, 'utf16le'), Buffer.from([0, 0])]);
   const uniSuffix = Buffer.from([0, 0]);
 
-  const headerSize = 0x24; // 36 bytes including Unicode offsets
-  const volumeIdOffset = headerSize;
-  const localBasePathOffset = volumeIdOffset + volumeId.length;
-  const commonPathSuffixOffset = localBasePathOffset + ansiPath.length;
-  const localBasePathOffsetUnicode = commonPathSuffixOffset + ansiSuffix.length;
-  const commonPathSuffixOffsetUnicode = localBasePathOffsetUnicode + uniPath.length;
-  const totalSize = commonPathSuffixOffsetUnicode + uniSuffix.length;
-
-  const header = Buffer.alloc(headerSize, 0);
-  header.writeUInt32LE(totalSize, 0);
-  header.writeUInt32LE(headerSize, 4);
-  header.writeUInt32LE(0x00000001, 8); // VolumeIDAndLocalBasePath
-  header.writeUInt32LE(volumeIdOffset, 12);
-  header.writeUInt32LE(localBasePathOffset, 16);
-  header.writeUInt32LE(0, 20);
-  header.writeUInt32LE(commonPathSuffixOffset, 24);
-  header.writeUInt32LE(localBasePathOffsetUnicode, 28);
-  header.writeUInt32LE(commonPathSuffixOffsetUnicode, 32);
-
+  const hdrSize = 0x24;
+  const localOff = hdrSize + volumeId.length;
+  const suffixOff = localOff + ansiPath.length;
+  const localOffUni = suffixOff + ansiSuffix.length;
+  const suffixOffUni = localOffUni + uniPath.length;
+  const header = writeU32s(Buffer.alloc(hdrSize, 0), [
+    [0, suffixOffUni + uniSuffix.length], [4, hdrSize], [8, 1], [12, hdrSize],
+    [16, localOff], [24, suffixOff], [28, localOffUni], [32, suffixOffUni]
+  ]);
   return Buffer.concat([header, volumeId, ansiPath, ansiSuffix, uniPath, uniSuffix]);
 }
 
-/**
- * Builds an [MS-SHLLINK] EnvironmentVariableDataBlock (0xA0000001) so Windows Shell
- * resolves and executes the shortcut cleanly without needing a shell PIDL or WSH COM.
- * @param {string} targetPath
- * @returns {Buffer}
- */
 function buildEnvVarDataBlock(targetPath) {
-  const block = Buffer.alloc(LNK_ENV_BLOCK_SIZE, 0);
-  block.writeUInt32LE(LNK_ENV_BLOCK_SIZE, 0);
-  block.writeUInt32LE(LNK_ENV_BLOCK_SIG, 4);
+  const block = writeU32s(Buffer.alloc(LNK_ENV_BLOCK_SIZE, 0), [[0, LNK_ENV_BLOCK_SIZE], [4, LNK_ENV_BLOCK_SIG]]);
   Buffer.from(targetPath, 'latin1').copy(block, 8, 0, 259);
   Buffer.from(targetPath, 'utf16le').copy(block, 268, 0, 518);
   return block;
 }
 
-/**
- * Creates a valid executable Windows .lnk shortcut Buffer in pure Node.js (zero COM/shells).
- * Defaults to SW_SHOWMINNOACTIVE (7) so the transient launcher never steals focus at sign-in.
- * @param {{
- *   targetPath: string,
- *   arguments?: string,
- *   workingDir?: string,
- *   description?: string,
- *   iconLocation?: string,
- *   showCommand?: number
- * }} options
- * @returns {Buffer}
- */
 export function createStartupLnkBuffer(options) {
-  const targetPath = String(options?.targetPath || '').trim();
-  if (!targetPath) {
-    throw new Error('createStartupLnkBuffer requires a non-empty targetPath');
-  }
-  const description = typeof options.description === 'string' ? options.description : '';
-  const workingDir = typeof options.workingDir === 'string' ? options.workingDir : '';
-  const args = typeof options.arguments === 'string' ? options.arguments : '';
-  const iconLocation = typeof options.iconLocation === 'string' ? options.iconLocation : '';
-  const showCommand = Number.isInteger(options.showCommand)
-    ? options.showCommand
-    : LNK_SW_SHOWMINNOACTIVE;
-
-  let flags =
-    LNK_FLAG_HAS_LINK_INFO |
-    LNK_FLAG_IS_UNICODE |
-    LNK_FLAG_FORCE_NO_LINK_TRACK |
-    LNK_FLAG_HAS_EXP_STRING;
-
-  const stringChunks = [];
-  if (description.length > 0) {
-    flags |= LNK_FLAG_HAS_NAME;
-    stringChunks.push(encodeCountedString(description, true));
-  }
-  if (workingDir.length > 0) {
-    flags |= LNK_FLAG_HAS_WORKING_DIR;
-    stringChunks.push(encodeCountedString(workingDir, true));
-  }
-  if (args.length > 0) {
-    flags |= LNK_FLAG_HAS_ARGUMENTS;
-    stringChunks.push(encodeCountedString(args, true));
-  }
-  if (iconLocation.length > 0) {
-    flags |= LNK_FLAG_HAS_ICON_LOCATION;
-    stringChunks.push(encodeCountedString(iconLocation, true));
-  }
-
-  const header = Buffer.alloc(LNK_HEADER_SIZE, 0);
-  header.writeUInt32LE(LNK_HEADER_SIZE, 0);
-  LNK_CLSID.copy(header, 4);
-  header.writeUInt32LE(flags >>> 0, 20);
-  header.writeUInt32LE(showCommand >>> 0, 60);
-
-  const linkInfo = buildLinkInfoBuffer(targetPath);
-  const envBlock = buildEnvVarDataBlock(targetPath);
-  const terminalBlock = Buffer.alloc(4, 0);
-
-  return Buffer.concat([header, linkInfo, ...stringChunks, envBlock, terminalBlock]);
+  const targetPath = trimmed(options?.targetPath);
+  if (!targetPath) throw new Error('createStartupLnkBuffer requires a non-empty targetPath');
+  const showCommand = Number.isInteger(options.showCommand) ? options.showCommand : LNK_SW_SHOWMINNOACTIVE;
+  const baseFlags = LNK.LINK_INFO | LNK.IS_UNICODE | LNK.FORCE_NO_LINK_TRACK | LNK.HAS_EXP_STRING;
+  const { flags, chunks } = encodeLnkStringData(
+    [[LNK.NAME, options.description], [LNK.WORKING_DIR, options.workingDir], [LNK.ARGUMENTS, options.arguments], [LNK.ICON_LOCATION, options.iconLocation]],
+    baseFlags,
+    true
+  );
+  return Buffer.concat([
+    buildLnkHeader(flags, showCommand), buildLinkInfoBuffer(targetPath), ...chunks, buildEnvVarDataBlock(targetPath), Buffer.alloc(4, 0)
+  ]);
 }
 
-/**
- * Inspects whether Atelier's transparent sign-in auto-start entry is enabled
- * (Windows Startup .lnk or macOS LaunchAgent .plist).
- * @param {{ platform?: string, homeDir?: string, env?: Record<string, string | undefined>, startupDir?: string, startupShortcutPath?: string }} [options]
- */
-export async function getStartupAutoStartStatus(options = {}) {
+/* -------------------------------------------------------------------------- */
+/* macOS LaunchAgent & Gatekeeper-Safe Launcher App                           */
+/* -------------------------------------------------------------------------- */
+
+export function getDefaultStartupShortcutPath(options = {}) {
   const platform = options.platform || process.platform;
-  const shortcutPath = getDefaultStartupShortcutPath(options);
-  if (!shortcutPath) {
-    return {
-      supported: false,
-      kind: null,
-      enabled: false,
-      path: null,
-      targetPath: null,
-      arguments: null
-    };
+  if (trimmed(options.startupShortcutPath)) return path.resolve(options.startupShortcutPath.trim());
+  if (trimmed(options.startupDir)) {
+    return path.join(path.resolve(options.startupDir.trim()), platform === 'darwin' ? MACOS_LAUNCH_AGENT_NAME : STARTUP_SHORTCUT_NAME);
+  }
+  const homeDir = options.homeDir || os.homedir();
+  if (platform === 'darwin') return path.join(homeDir, 'Library', 'LaunchAgents', MACOS_LAUNCH_AGENT_NAME);
+  if (platform !== 'win32') return null;
+  const appData = resolveWindowsAppData(options, homeDir, options.env || process.env);
+  return path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', STARTUP_SHORTCUT_NAME);
+}
+
+export function createMacLaunchAgentPlist(options) {
+  const label = trimmed(options?.label) || MACOS_LAUNCH_AGENT_LABEL;
+  const nodePath = trimmed(options?.nodePath);
+  const startScriptPath = trimmed(options?.startScriptPath);
+  if (!nodePath || !startScriptPath) throw new Error('createMacLaunchAgentPlist requires non-empty nodePath and startScriptPath');
+  const workingDir = String(options?.workingDir || path.dirname(startScriptPath));
+  const logPath = String(options?.logPath || '');
+  const nodeDir = path.posix.dirname(nodePath.replaceAll('\\', '/'));
+  const pathParts = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+  if (nodeDir && nodeDir !== '.' && !pathParts.includes(nodeDir)) pathParts.unshift(nodeDir);
+
+  return buildXmlPlist([
+    ['Label', label],
+    ['ProgramArguments', [nodePath, startScriptPath]],
+    ['WorkingDirectory', workingDir],
+    ['RunAtLoad', true],
+    ['EnvironmentVariables', { PATH: String(options?.envPath || pathParts.join(':')) }],
+    ['StandardOutPath', logPath],
+    ['StandardErrorPath', logPath]
+  ]);
+}
+
+export function parseMacLaunchAgentPlist(rawText) {
+  if (typeof rawText !== 'string' || !rawText.includes('<plist')) {
+    return { isValid: false, label: null, programArguments: [], targetPath: null, arguments: null, workingDir: null, runAtLoad: false };
+  }
+  const readKey = (k) => {
+    const m = new RegExp(`<key>\\s*${k}\\s*</key>\\s*<string>([^<]+)</string>`, 'i').exec(rawText);
+    return m ? unescapeXml(m[1]).trim() : null;
+  };
+  const label = readKey('Label');
+  const workingDir = readKey('WorkingDirectory');
+  const runAtLoad = /<key>\s*RunAtLoad\s*<\/key>\s*<true\s*\/>/i.test(rawText);
+  const progBlock = /<key>\s*ProgramArguments\s*<\/key>\s*<array>([\s\S]*?)<\/array>/i.exec(rawText);
+  const programArguments = progBlock ? [...progBlock[1].matchAll(/<string>([^<]*)<\/string>/gi)].map((m) => unescapeXml(m[1])) : [];
+  const targetPath = programArguments[0] || null;
+  return {
+    isValid: Boolean(label && targetPath && programArguments.length >= 2),
+    label, programArguments, targetPath,
+    arguments: programArguments.length > 1 ? programArguments.slice(1).join(' ') : null,
+    workingDir, runAtLoad
+  };
+}
+
+export function getDefaultMacLauncherAppPath(options = {}) {
+  if (trimmed(options.macLauncherAppPath)) return path.resolve(options.macLauncherAppPath.trim());
+  if ((options.platform || process.platform) !== 'darwin') return null;
+  return path.join(options.homeDir || os.homedir(), 'Applications', MACOS_LAUNCHER_APP_NAME);
+}
+
+export function discoverMacAntigravityApp(options = {}) {
+  if (trimmed(options.antigravityAppPath)) {
+    const resolved = path.resolve(options.antigravityAppPath.trim());
+    return fsSync.existsSync(resolved) ? resolved : null;
+  }
+  if ((options.platform || process.platform) !== 'darwin') return null;
+  const candidates = ['/Applications/Antigravity.app', path.join(options.homeDir || os.homedir(), 'Applications', 'Antigravity.app')];
+  for (const candidate of candidates) {
+    try { if (fsSync.existsSync(candidate) && fsSync.statSync(candidate).isDirectory()) return candidate; } catch {}
+  }
+  return null;
+}
+
+export function createMacLauncherInfoPlist(options = {}) {
+  const version = String(options.version || '0.4.0');
+  return buildXmlPlist([
+    ['CFBundleName', 'Antigravity Atelier'],
+    ['CFBundleDisplayName', 'Antigravity Atelier'],
+    ['CFBundleIdentifier', 'com.antigravity.atelier.launcher'],
+    ['CFBundleVersion', version],
+    ['CFBundleShortVersionString', version],
+    ['CFBundleExecutable', 'launch'],
+    ['CFBundlePackageType', 'APPL'],
+    ['LSMinimumSystemVersion', '12.0'],
+    ['LSUIElement', true],
+    ['CFBundleIconFile', trimmed(options.iconFile)]
+  ]);
+}
+
+export function createMacLauncherScript(options) {
+  const nodePath = String(options?.nodePath || '/usr/local/bin/node');
+  const startScriptPath = String(options?.startScriptPath || '');
+  const debugFlag = String(options?.debugFlag || REMOTE_DEBUG_FLAG);
+  const preferredApp = trimmed(options?.antigravityAppPath);
+
+  return buildPosixNodeScript(
+    nodePath,
+    [
+      `START_SCRIPT=${escapePosixSingleQuoted(startScriptPath)}`,
+      'if [ -n "$NODE_BIN" ] && [ -f "$START_SCRIPT" ]; then',
+      '  "$NODE_BIN" "$START_SCRIPT" >/dev/null 2>&1 || true',
+      'fi',
+      '',
+      ...(preferredApp
+        ? [`TARGET_APP=${escapePosixSingleQuoted(preferredApp)}`, 'if [ ! -d "$TARGET_APP" ]; then', '  TARGET_APP=""', 'fi']
+        : ['TARGET_APP=""']),
+      'if [ -z "$TARGET_APP" ] && [ -d "/Applications/Antigravity.app" ]; then',
+      '  TARGET_APP="/Applications/Antigravity.app"',
+      'elif [ -z "$TARGET_APP" ] && [ -d "$HOME/Applications/Antigravity.app" ]; then',
+      '  TARGET_APP="$HOME/Applications/Antigravity.app"',
+      'elif [ -z "$TARGET_APP" ]; then',
+      '  TARGET_APP="Antigravity"',
+      'fi',
+      `exec /usr/bin/open -a "$TARGET_APP" --args ${escapePosixSingleQuoted(debugFlag)}`
+    ],
+    '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+  );
+}
+
+export async function getMacLauncherAppStatus(options = {}) {
+  const appPath = getDefaultMacLauncherAppPath(options);
+  if (!appPath) return { supported: false, installed: false, path: null, hasDebugFlag: false, antigravityAppPath: null };
+  const antigravityAppPath = discoverMacAntigravityApp(options);
+  try {
+    const hasDebugFlag = (await fs.readFile(path.join(appPath, 'Contents', 'MacOS', 'launch'), 'utf8')).includes(REMOTE_DEBUG_FLAG);
+    const hasPlist = fsSync.existsSync(path.join(appPath, 'Contents', 'Info.plist'));
+    return { supported: true, installed: Boolean(hasPlist && hasDebugFlag), path: appPath, hasDebugFlag, antigravityAppPath };
+  } catch {
+    return { supported: true, installed: false, path: appPath, hasDebugFlag: false, antigravityAppPath };
+  }
+}
+
+export async function installMacLauncherApp(options = {}) {
+  const dryRun = Boolean(options.dryRun);
+  const appPath = getDefaultMacLauncherAppPath(options);
+  if (!appPath) return { supported: false, installed: false, wouldInstall: false, dryRun, path: null, antigravityAppPath: null };
+
+  const { startScriptPath, nodePath } = resolvePluginScriptPaths(options);
+  const antigravityAppPath = discoverMacAntigravityApp(options);
+  let iconFile = null;
+  let sourceIconPath = null;
+  if (antigravityAppPath) {
+    try {
+      const resDir = path.join(antigravityAppPath, 'Contents', 'Resources');
+      const icns = (await fs.readdir(resDir)).find((name) => name.toLowerCase().endsWith('.icns'));
+      if (icns) { iconFile = icns; sourceIconPath = path.join(resDir, icns); }
+    } catch {}
   }
 
-  const isMacPlist = platform === 'darwin' || shortcutPath.toLowerCase().endsWith('.plist');
-  const kind = isMacPlist ? 'macos-launchagent' : 'windows-startup';
+  if (!dryRun) {
+    const macOsDir = path.join(appPath, 'Contents', 'MacOS');
+    const resourcesDir = path.join(appPath, 'Contents', 'Resources');
+    await Promise.all([fs.mkdir(macOsDir, { recursive: true, mode: 0o755 }), fs.mkdir(resourcesDir, { recursive: true, mode: 0o755 })]);
+    if (sourceIconPath && iconFile) {
+      try { await fs.copyFile(sourceIconPath, path.join(resourcesDir, iconFile)); } catch { iconFile = null; }
+    }
+    const launchPath = path.join(macOsDir, 'launch');
+    await fs.writeFile(path.join(appPath, 'Contents', 'Info.plist'), createMacLauncherInfoPlist({ version: options.version, iconFile }), { encoding: 'utf8', mode: 0o644 });
+    await fs.writeFile(launchPath, createMacLauncherScript({ nodePath, startScriptPath, antigravityAppPath }), { encoding: 'utf8', mode: 0o755 });
+    try { await fs.chmod(launchPath, 0o755); } catch {}
+  }
+
+  return { supported: true, installed: !dryRun, wouldInstall: dryRun, dryRun, path: appPath, antigravityAppPath, copiedIcon: Boolean(iconFile) };
+}
+
+export async function removeMacLauncherApp(options = {}) {
+  const dryRun = Boolean(options.dryRun);
+  const appPath = getDefaultMacLauncherAppPath(options);
+  if (!appPath) return { supported: false, removed: false, wouldRemove: false, dryRun, path: null };
+  const baseName = path.basename(appPath);
+  if (baseName !== MACOS_LAUNCHER_APP_NAME && !options.allowCustomLauncherPath) {
+    throw new Error(`Safety guard refused to remove unexpected macOS launcher app "${baseName}" (${appPath})`);
+  }
+  if (!fsSync.existsSync(appPath)) return { supported: true, removed: false, wouldRemove: false, dryRun, path: appPath };
+  if (!dryRun) await fs.rm(appPath, { recursive: true, force: true });
+  return { supported: true, removed: !dryRun, wouldRemove: dryRun, dryRun, path: appPath };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Sign-In Auto-Start (Windows Startup .lnk / macOS LaunchAgent .plist)       */
+/* -------------------------------------------------------------------------- */
+
+function resolveAutoStartTarget(options) {
+  const platform = options.platform || process.platform;
+  const shortcutPath = getDefaultStartupShortcutPath(options);
+  const isMacPlist = Boolean(shortcutPath && (platform === 'darwin' || shortcutPath.toLowerCase().endsWith('.plist')));
+  return { platform, shortcutPath, isMacPlist, kind: shortcutPath ? (isMacPlist ? 'macos-launchagent' : 'windows-startup') : null };
+}
+
+export async function getStartupAutoStartStatus(options = {}) {
+  const { shortcutPath, isMacPlist, kind } = resolveAutoStartTarget(options);
+  if (!shortcutPath) return { supported: false, kind: null, enabled: false, path: null, targetPath: null, arguments: null };
+  const base = { supported: true, kind, enabled: false, path: shortcutPath, targetPath: null, arguments: null };
 
   try {
     if (isMacPlist) {
-      const raw = await fs.readFile(shortcutPath, 'utf8');
-      const parsed = parseMacLaunchAgentPlist(raw);
-      return {
-        supported: true,
-        kind,
-        enabled: Boolean(parsed.isValid),
-        path: shortcutPath,
-        label: parsed.label,
-        targetPath: parsed.targetPath,
-        arguments: parsed.arguments
-      };
+      const parsed = parseMacLaunchAgentPlist(await fs.readFile(shortcutPath, 'utf8'));
+      return { ...base, enabled: Boolean(parsed.isValid), label: parsed.label, targetPath: parsed.targetPath, arguments: parsed.arguments };
     }
-    const buf = await fs.readFile(shortcutPath);
-    const parsed = parseLnkBuffer(buf);
+    const parsed = parseLnkBuffer(await fs.readFile(shortcutPath));
     return {
-      supported: true,
-      kind,
-      enabled: Boolean(parsed.isValid),
-      path: shortcutPath,
+      ...base, enabled: Boolean(parsed.isValid),
       targetPath: parsed.isValid ? parsed.localBasePath || null : null,
       arguments: parsed.isValid ? parsed.arguments || null : null
     };
   } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      return {
-        supported: true,
-        kind,
-        enabled: false,
-        path: shortcutPath,
-        targetPath: null,
-        arguments: null
-      };
-    }
-    return {
-      supported: true,
-      kind,
-      enabled: false,
-      path: shortcutPath,
-      targetPath: null,
-      arguments: null,
-      error: err instanceof Error ? err.message : String(err)
-    };
+    return err && err.code === 'ENOENT' ? base : { ...base, error: formatError(err) };
   }
 }
 
-/**
- * Installs a transparent sign-in auto-start entry so the Atelier background watcher starts
- * automatically at login and attaches whenever Antigravity opens:
- *   - Windows: %APPDATA%\...\Startup\Antigravity Atelier.lnk
- *   - macOS:   ~/Library/LaunchAgents/com.antigravity.atelier.plist
- * @param {{
- *   pluginDir?: string,
- *   startScriptPath?: string,
- *   nodePath?: string,
- *   watchLogPath?: string,
- *   platform?: string,
- *   homeDir?: string,
- *   env?: Record<string, string | undefined>,
- *   startupDir?: string,
- *   startupShortcutPath?: string,
- *   dryRun?: boolean
- * }} [options]
- */
 export async function installStartupAutoStart(options = {}) {
   const dryRun = Boolean(options.dryRun);
-  const platform = options.platform || process.platform;
-  const shortcutPath = getDefaultStartupShortcutPath(options);
-  if (!shortcutPath) {
-    return {
-      supported: false,
-      kind: null,
-      installed: false,
-      wouldInstall: false,
-      dryRun,
-      path: null
-    };
-  }
+  const { platform, shortcutPath, isMacPlist, kind } = resolveAutoStartTarget(options);
+  if (!shortcutPath) return { supported: false, kind: null, installed: false, wouldInstall: false, dryRun, path: null };
 
-  const pluginDir = path.resolve(options.pluginDir || getDefaultPluginDir(options));
-  const startScriptPath = path.resolve(
-    options.startScriptPath || path.join(pluginDir, 'src', 'cli', 'start.mjs')
-  );
-  const nodePath = path.resolve(options.nodePath || process.execPath);
-  const isMacPlist = platform === 'darwin' || shortcutPath.toLowerCase().endsWith('.plist');
+  const { pluginDir, startScriptPath, nodePath } = resolvePluginScriptPaths(options);
+  const base = { supported: true, kind, installed: !dryRun, wouldInstall: dryRun, dryRun, path: shortcutPath, targetPath: nodePath };
 
   if (isMacPlist) {
     const logPath = options.watchLogPath || getDefaultWatchLogPath({ homeDir: options.homeDir });
-    const plistText = createMacLaunchAgentPlist({
-      label: MACOS_LAUNCH_AGENT_LABEL,
-      nodePath,
-      startScriptPath,
-      workingDir: pluginDir,
-      logPath
-    });
-
+    const plistText = createMacLaunchAgentPlist({ label: MACOS_LAUNCH_AGENT_LABEL, nodePath, startScriptPath, workingDir: pluginDir, logPath });
     if (!dryRun) {
       await fs.mkdir(path.dirname(shortcutPath), { recursive: true, mode: 0o755 });
       await writeBufferAtomically(shortcutPath, Buffer.from(plistText, 'utf8'));
-      if (shouldSyncRealMacLaunchd(options, platform, true, dryRun)) {
-        const domain = `gui/${process.getuid()}`;
-        const serviceTarget = `${domain}/${MACOS_LAUNCH_AGENT_LABEL}`;
-        await runLaunchctl(['bootout', serviceTarget]);
-        await runLaunchctl(['bootstrap', domain, shortcutPath]);
-      }
+      await syncMacLaunchd(options, platform, true, dryRun, 'install', shortcutPath);
     }
-
-    return {
-      supported: true,
-      kind: 'macos-launchagent',
-      installed: !dryRun,
-      wouldInstall: dryRun,
-      dryRun,
-      path: shortcutPath,
-      label: MACOS_LAUNCH_AGENT_LABEL,
-      targetPath: nodePath,
-      arguments: startScriptPath
-    };
+    return { ...base, label: MACOS_LAUNCH_AGENT_LABEL, arguments: startScriptPath };
   }
 
   const args = `"${startScriptPath}"`;
   const buf = createStartupLnkBuffer({
-    targetPath: nodePath,
-    arguments: args,
-    workingDir: pluginDir,
-    description: 'Antigravity Atelier background watcher',
-    iconLocation: nodePath,
-    showCommand: LNK_SW_SHOWMINNOACTIVE
+    targetPath: nodePath, arguments: args, workingDir: pluginDir,
+    description: 'Antigravity Atelier background watcher', iconLocation: nodePath, showCommand: LNK_SW_SHOWMINNOACTIVE
   });
-
   if (!dryRun) {
     await fs.mkdir(path.dirname(shortcutPath), { recursive: true });
     await writeBufferAtomically(shortcutPath, buf);
   }
-
-  return {
-    supported: true,
-    kind: 'windows-startup',
-    installed: !dryRun,
-    wouldInstall: dryRun,
-    dryRun,
-    path: shortcutPath,
-    targetPath: nodePath,
-    arguments: args
-  };
+  return { ...base, arguments: args };
 }
 
-/**
- * Cleanly removes Atelier's sign-in auto-start entry (Windows Startup .lnk or macOS LaunchAgent .plist).
- * @param {{
- *   platform?: string,
- *   homeDir?: string,
- *   env?: Record<string, string | undefined>,
- *   startupDir?: string,
- *   startupShortcutPath?: string,
- *   dryRun?: boolean
- * }} [options]
- */
 export async function removeStartupAutoStart(options = {}) {
   const dryRun = Boolean(options.dryRun);
-  const platform = options.platform || process.platform;
-  const shortcutPath = getDefaultStartupShortcutPath(options);
-  if (!shortcutPath) {
-    return {
-      supported: false,
-      kind: null,
-      removed: false,
-      wouldRemove: false,
-      dryRun,
-      path: null
-    };
-  }
-
-  const isMacPlist = platform === 'darwin' || shortcutPath.toLowerCase().endsWith('.plist');
-  const kind = isMacPlist ? 'macos-launchagent' : 'windows-startup';
-  const exists = fsSync.existsSync(shortcutPath);
-  if (!exists) {
-    return {
-      supported: true,
-      kind,
-      removed: false,
-      wouldRemove: false,
-      dryRun,
-      path: shortcutPath
-    };
-  }
+  const { platform, shortcutPath, isMacPlist, kind } = resolveAutoStartTarget(options);
+  if (!shortcutPath) return { supported: false, kind: null, removed: false, wouldRemove: false, dryRun, path: null };
+  if (!fsSync.existsSync(shortcutPath)) return { supported: true, kind, removed: false, wouldRemove: false, dryRun, path: shortcutPath };
 
   if (!dryRun) {
-    if (shouldSyncRealMacLaunchd(options, platform, isMacPlist, dryRun)) {
-      const domain = `gui/${process.getuid()}`;
-      const serviceTarget = `${domain}/${MACOS_LAUNCH_AGENT_LABEL}`;
-      const bootedOut = await runLaunchctl(['bootout', serviceTarget]);
-      if (!bootedOut) {
-        await runLaunchctl(['bootout', domain, shortcutPath]);
-      }
-    }
-    try {
-      await fs.unlink(shortcutPath);
-    } catch (err) {
-      if (!err || err.code !== 'ENOENT') {
-        throw err;
-      }
-    }
+    await syncMacLaunchd(options, platform, isMacPlist, dryRun, 'remove', shortcutPath);
+    await unlinkIfExists(shortcutPath);
   }
-
-  return {
-    supported: true,
-    kind,
-    removed: !dryRun,
-    wouldRemove: dryRun,
-    dryRun,
-    path: shortcutPath
-  };
+  return { supported: true, kind, removed: !dryRun, wouldRemove: dryRun, dryRun, path: shortcutPath };
 }
 
-/**
- * Checks whether parsed .lnk metadata targets the Antigravity Desktop App executable.
- * Explicitly excludes Atelier's own Startup / watcher shortcuts targeting node.exe.
- * @param {ReturnType<typeof parseLnkBuffer>} parsed
- * @param {string} [filePath]
- * @returns {boolean}
- */
-export function isAntigravityShortcutMeta(parsed, filePath = '') {
-  if (!parsed || !parsed.isValid) {
-    return false;
-  }
+/* -------------------------------------------------------------------------- */
+/* Windows Shortcut Discovery, Patching & Lossless Reversion                  */
+/* -------------------------------------------------------------------------- */
 
+export function isAntigravityShortcutMeta(parsed, filePath = '') {
+  if (!parsed || !parsed.isValid) return false;
   const baseName = path.basename(filePath || '');
   const targetPath = parsed.localBasePath || '';
-  if (
-    /atelier/i.test(baseName) ||
-    /(?:^|[\\/])node(?:\.exe)?$/i.test(targetPath) ||
-    /antigravity-atelier/i.test(parsed.arguments || '')
-  ) {
+  if (/atelier/i.test(baseName) || /(?:^|[\\/])node(?:\.exe)?$/i.test(targetPath) || /antigravity-atelier/i.test(parsed.arguments || '')) {
     return false;
   }
-
-  const fields = [
-    baseName,
-    parsed.name || '',
-    parsed.relativePath || '',
-    parsed.workingDir || '',
-    parsed.iconLocation || '',
-    targetPath
-  ];
-
-  return fields.some((field) => /antigravity(?:\.exe)?/i.test(field));
+  return [baseName, parsed.name, parsed.relativePath, parsed.workingDir, parsed.iconLocation, targetPath]
+    .some((field) => /antigravity(?:\.exe)?/i.test(field || ''));
 }
 
 async function getCanonicalPathKey(targetPath, isWin) {
-  let canonical;
-  try {
-    canonical = await fs.realpath(targetPath);
-  } catch {
-    canonical = path.resolve(targetPath);
-  }
+  const canonical = await fs.realpath(targetPath).catch(() => path.resolve(targetPath));
   return isWin ? canonical.toLowerCase() : canonical;
 }
 
-/**
- * Discovers Windows .lnk shortcuts targeting Antigravity across Desktop (including OneDrive),
- * 2-level nested Start Menu folders, and Taskbar.
- * Returns an empty array on non-Windows platforms unless explicit extraDirs are passed.
- * @param {{ platform?: string, homeDir?: string, env?: Record<string, string | undefined>, extraDirs?: string[] }} [options]
- * @returns {Promise<string[]>}
- */
 export async function discoverAntigravityShortcuts(options = {}) {
-  const platform = options.platform || process.platform;
-  const isWin = platform === 'win32';
+  const isWin = (options.platform || process.platform) === 'win32';
   const homeDir = options.homeDir || os.homedir();
   const isRealHome = path.resolve(homeDir) === path.resolve(os.homedir());
   const env = options.env || (isRealHome ? process.env : {});
-  /** @type {Array<{ dir: string, maxDepth: number, matchAllSubdirs: boolean }>} */
   const searchRoots = [];
+  const addRoot = (dir, maxDepth = 1, matchAllSubdirs = false) => { if (dir) searchRoots.push({ dir, maxDepth, matchAllSubdirs }); };
 
   if (Array.isArray(options.extraDirs)) {
-    for (const dir of options.extraDirs) {
-      if (dir) {
-        searchRoots.push({ dir, maxDepth: 2, matchAllSubdirs: true });
-      }
-    }
+    for (const dir of options.extraDirs) addRoot(dir, 2, true);
   } else if (isWin) {
-    const appData =
-      options.homeDir && !options.env?.APPDATA
-        ? path.join(homeDir, 'AppData', 'Roaming')
-        : env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+    const appData = resolveWindowsAppData(options, homeDir, env);
     const publicDir = env.PUBLIC || (isRealHome && !options.env ? 'C:\\Users\\Public' : null);
-
-    searchRoots.push({ dir: path.join(homeDir, 'Desktop'), maxDepth: 1, matchAllSubdirs: false });
-    if (typeof env.OneDrive === 'string' && env.OneDrive.trim()) {
-      searchRoots.push({
-        dir: path.join(env.OneDrive.trim(), 'Desktop'),
-        maxDepth: 1,
-        matchAllSubdirs: false
-      });
+    addRoot(path.join(homeDir, 'Desktop'));
+    for (const key of ['OneDrive', 'OneDriveCommercial']) {
+      if (trimmed(env[key])) addRoot(path.join(env[key].trim(), 'Desktop'));
     }
-    if (typeof env.OneDriveCommercial === 'string' && env.OneDriveCommercial.trim()) {
-      searchRoots.push({
-        dir: path.join(env.OneDriveCommercial.trim(), 'Desktop'),
-        maxDepth: 1,
-        matchAllSubdirs: false
-      });
-    }
-    searchRoots.push({
-      dir: path.join(homeDir, 'OneDrive', 'Desktop'),
-      maxDepth: 1,
-      matchAllSubdirs: false
-    });
-    if (publicDir) {
-      searchRoots.push({
-        dir: path.join(publicDir, 'Desktop'),
-        maxDepth: 1,
-        matchAllSubdirs: false
-      });
-    }
-    searchRoots.push({
-      dir: path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
-      maxDepth: 2,
-      matchAllSubdirs: true
-    });
-    searchRoots.push({
-      dir: path.join(
-        appData,
-        'Microsoft',
-        'Internet Explorer',
-        'Quick Launch',
-        'User Pinned',
-        'TaskBar'
-      ),
-      maxDepth: 1,
-      matchAllSubdirs: false
-    });
+    addRoot(path.join(homeDir, 'OneDrive', 'Desktop'));
+    if (publicDir) addRoot(path.join(publicDir, 'Desktop'));
+    addRoot(path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'), 2, true);
+    addRoot(path.join(appData, 'Microsoft', 'Internet Explorer', 'Quick Launch', 'User Pinned', 'TaskBar'));
   }
 
   const found = [];
@@ -1480,14 +706,8 @@ export async function discoverAntigravityShortcuts(options = {}) {
   const seenDirs = new Set();
 
   async function scanDirectory(dirPath, depth, maxDepth, matchAllSubdirs) {
-    if (!dirPath) return;
     let entries;
-    try {
-      entries = await fs.readdir(dirPath, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
+    try { entries = await fs.readdir(dirPath, { withFileTypes: true }); } catch { return; }
     const dirKey = await getCanonicalPathKey(dirPath, isWin);
     if (seenDirs.has(dirKey)) return;
     seenDirs.add(dirKey);
@@ -1498,38 +718,23 @@ export async function discoverAntigravityShortcuts(options = {}) {
         const fileKey = await getCanonicalPathKey(fullPath, isWin);
         if (seenFiles.has(fileKey)) continue;
         try {
-          const buf = await fs.readFile(fullPath);
-          const parsed = parseLnkBuffer(buf);
-          if (isAntigravityShortcutMeta(parsed, fullPath)) {
+          if (isAntigravityShortcutMeta(parseLnkBuffer(await fs.readFile(fullPath)), fullPath)) {
             seenFiles.add(fileKey);
             found.push(fullPath);
           }
-        } catch {
-          // Skip unreadable shortcut files.
-        }
-      } else if (entry.isDirectory() && depth < maxDepth) {
-        if (matchAllSubdirs || /antigravity/i.test(entry.name)) {
-          await scanDirectory(fullPath, depth + 1, maxDepth, matchAllSubdirs);
-        }
+        } catch {}
+      } else if (entry.isDirectory() && depth < maxDepth && (matchAllSubdirs || /antigravity/i.test(entry.name))) {
+        await scanDirectory(fullPath, depth + 1, maxDepth, matchAllSubdirs);
       }
     }
   }
 
-  for (const root of searchRoots) {
-    await scanDirectory(root.dir, 0, root.maxDepth, root.matchAllSubdirs);
-  }
-
+  for (const root of searchRoots) await scanDirectory(root.dir, 0, root.maxDepth, root.matchAllSubdirs);
   return found;
 }
 
-/**
- * Atomically writes a buffer to a target file via a temporary sibling file.
- * @param {string} targetPath
- * @param {Buffer} buffer
- */
 async function writeBufferAtomically(targetPath, buffer) {
-  const dir = path.dirname(targetPath);
-  const tmpPath = path.join(dir, `.atelier-lnk.${process.pid}.${crypto.randomUUID()}.tmp`);
+  const tmpPath = path.join(path.dirname(targetPath), `.atelier-lnk.${process.pid}.${crypto.randomUUID()}.tmp`);
   try {
     await fs.writeFile(tmpPath, buffer);
     await fs.rename(tmpPath, targetPath);
@@ -1539,542 +744,192 @@ async function writeBufferAtomically(targetPath, buffer) {
   }
 }
 
-/**
- * Adds --remote-debugging-port=0 to Antigravity Windows .lnk shortcuts with optional backup.
- * @param {{
- *   shortcutPaths?: string[],
- *   platform?: string,
- *   homeDir?: string,
- *   env?: Record<string, string | undefined>,
- *   backupDir?: string | null,
- *   dryRun?: boolean,
- *   flag?: string
- * }} [options]
- */
-export async function patchShortcutsWithDebugFlag(options = {}) {
+async function processShortcuts(options, isPatch) {
   const dryRun = Boolean(options.dryRun);
   const flag = options.flag || REMOTE_DEBUG_FLAG;
-  const targets = Array.isArray(options.shortcutPaths)
-    ? options.shortcutPaths
-    : await discoverAntigravityShortcuts(options);
-
+  const targets = Array.isArray(options.shortcutPaths) ? options.shortcutPaths : await discoverAntigravityShortcuts(options);
+  const key = isPatch ? 'patched' : 'reverted';
   const items = [];
 
   for (const lnkPath of targets) {
     try {
       const original = await fs.readFile(lnkPath);
-      const result = addDebugFlagToLnkBuffer(original, flag);
+      const result = isPatch ? addDebugFlagToLnkBuffer(original, flag) : stripDebugFlagFromLnkBuffer(original, flag);
       let backupPath = null;
-
       if (result.changed && !dryRun) {
-        if (options.backupDir) {
+        if (isPatch && options.backupDir) {
           await fs.mkdir(options.backupDir, { recursive: true });
           const hash = crypto.createHash('sha256').update(lnkPath).digest('hex').slice(0, 12);
           backupPath = path.join(options.backupDir, `${path.basename(lnkPath)}.${hash}.bak`);
-          if (!fsSync.existsSync(backupPath)) {
-            await fs.writeFile(backupPath, original);
-          }
+          if (!fsSync.existsSync(backupPath)) await fs.writeFile(backupPath, original);
         }
         await writeBufferAtomically(lnkPath, result.buffer);
       }
-
       items.push({
-        path: lnkPath,
-        patched: result.changed,
-        dryRun,
-        previousArgs: result.previousArgs,
-        nextArgs: result.nextArgs,
-        backupPath
+        path: lnkPath, [key]: result.changed, dryRun, previousArgs: result.previousArgs, nextArgs: result.nextArgs,
+        ...(isPatch ? { backupPath } : {})
       });
     } catch (err) {
-      items.push({
-        path: lnkPath,
-        patched: false,
-        dryRun,
-        error: err instanceof Error ? err.message : String(err)
-      });
+      items.push({ path: lnkPath, [key]: false, dryRun, error: formatError(err) });
     }
   }
-
-  return {
-    scanned: targets.length,
-    patchedCount: items.filter((i) => i.patched).length,
-    items
-  };
+  return { scanned: targets.length, [`${key}Count`]: items.filter((i) => i[key]).length, items };
 }
 
-/**
- * Strips --remote-debugging-port=0 from Antigravity Windows .lnk shortcuts cleanly.
- * @param {{
- *   shortcutPaths?: string[],
- *   platform?: string,
- *   homeDir?: string,
- *   env?: Record<string, string | undefined>,
- *   dryRun?: boolean,
- *   flag?: string
- * }} [options]
- */
-export async function revertShortcutsDebugFlag(options = {}) {
-  const dryRun = Boolean(options.dryRun);
-  const flag = options.flag || REMOTE_DEBUG_FLAG;
-  const targets = Array.isArray(options.shortcutPaths)
-    ? options.shortcutPaths
-    : await discoverAntigravityShortcuts(options);
+export const patchShortcutsWithDebugFlag = (options = {}) => processShortcuts(options, true);
+export const revertShortcutsDebugFlag = (options = {}) => processShortcuts(options, false);
 
-  const items = [];
+/* -------------------------------------------------------------------------- */
+/* Watcher Shutdown, Live CDP Revert & Full Uninstall                         */
+/* -------------------------------------------------------------------------- */
 
-  for (const lnkPath of targets) {
-    try {
-      const current = await fs.readFile(lnkPath);
-      const result = stripDebugFlagFromLnkBuffer(current, flag);
-      if (result.changed && !dryRun) {
-        await writeBufferAtomically(lnkPath, result.buffer);
-      }
-      items.push({
-        path: lnkPath,
-        reverted: result.changed,
-        dryRun,
-        previousArgs: result.previousArgs,
-        nextArgs: result.nextArgs
-      });
-    } catch (err) {
-      items.push({
-        path: lnkPath,
-        reverted: false,
-        dryRun,
-        error: err instanceof Error ? err.message : String(err)
-      });
-    }
-  }
-
-  return {
-    scanned: targets.length,
-    revertedCount: items.filter((i) => i.reverted).length,
-    items
-  };
-}
-
-/**
- * Sends an authenticated loopback shutdown request to a running Atelier watcher daemon.
- * @param {number} controlPort
- * @param {string} token
- * @param {number} [timeoutMs]
- * @returns {Promise<boolean>}
- */
 function requestWatcherLoopbackShutdown(controlPort, token, timeoutMs = 1500) {
-  if (!Number.isInteger(controlPort) || controlPort < 1 || controlPort > 65535) {
-    return Promise.resolve(false);
-  }
+  if (!Number.isInteger(controlPort) || controlPort < 1 || controlPort > 65535) return Promise.resolve(false);
   const url = normalizeLoopbackUrl(`http://127.0.0.1:${controlPort}/shutdown`, 'http');
-
   return new Promise((resolve) => {
     const req = http.request(
       url,
-      {
-        method: 'POST',
-        timeout: timeoutMs,
-        headers: {
-          'x-atelier-token': String(token || ''),
-          'content-length': '0'
-        }
-      },
-      (res) => {
-        res.resume();
-        resolve(res.statusCode === 200);
-      }
+      { method: 'POST', timeout: timeoutMs, headers: { 'x-atelier-token': String(token || ''), 'content-length': '0' } },
+      (res) => { res.resume(); resolve(res.statusCode === 200); }
     );
-
-    req.on('timeout', () => {
-      req.destroy();
-      resolve(false);
-    });
-    req.on('error', () => {
-      resolve(false);
-    });
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.on('error', () => resolve(false));
     req.end();
   });
 }
 
-/**
- * Checks whether an OS PID is currently alive without signaling termination.
- * @param {number} pid
- * @returns {boolean}
- */
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return Boolean(err && err.code === 'EPERM');
-  }
-}
-
-/**
- * Stops any running Atelier watcher daemon cleanly via its PID lock file (never touches Antigravity).
- * @param {{
- *   lockFilePath?: string,
- *   homeDir?: string,
- *   skipCurrentPid?: boolean,
- *   dryRun?: boolean,
- *   timeoutMs?: number
- * }} [options]
- */
 export async function stopWatcherDaemon(options = {}) {
   const dryRun = Boolean(options.dryRun);
   const lockPath = options.lockFilePath || getDefaultLockFilePath(options);
-
   let rawText;
   try {
     rawText = await fs.readFile(lockPath, 'utf8');
   } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      return {
-        lockPath,
-        foundLock: false,
-        stopped: false,
-        removedLock: false
-      };
-    }
+    if (err && err.code === 'ENOENT') return { lockPath, foundLock: false, stopped: false, removedLock: false };
     throw err;
   }
 
   let lockData = null;
-  try {
-    lockData = JSON.parse(rawText);
-  } catch {
-    lockData = null;
-  }
-
+  try { lockData = JSON.parse(rawText); } catch {}
   const pid = Number.isInteger(lockData?.pid) ? lockData.pid : null;
-  const isSelf = pid === process.pid;
-
-  if (dryRun) {
-    return {
-      lockPath,
-      foundLock: true,
-      pid,
-      stopped: false,
-      removedLock: false,
-      dryRun: true
-    };
-  }
+  if (dryRun) return { lockPath, foundLock: true, pid, stopped: false, removedLock: false, dryRun: true };
 
   let stopped = false;
-
-  if (pid && !(options.skipCurrentPid && isSelf) && !isSelf) {
+  if (pid && pid !== process.pid) {
     if (Number.isInteger(lockData?.controlPort) && typeof lockData?.token === 'string') {
-      stopped = await requestWatcherLoopbackShutdown(
-        lockData.controlPort,
-        lockData.token,
-        options.timeoutMs ?? 1500
-      );
+      stopped = await requestWatcherLoopbackShutdown(lockData.controlPort, lockData.token, options.timeoutMs ?? 1500);
     }
-
     if (!stopped && lockData?.app === 'antigravity-atelier-watch' && isPidAlive(pid)) {
-      try {
-        process.kill(pid, 'SIGTERM');
-        stopped = true;
-      } catch {
-        stopped = false;
-      }
+      try { process.kill(pid, 'SIGTERM'); stopped = true; } catch { stopped = false; }
     }
-
-    // Give watcher a brief window to close its CDP sessions cleanly
     if (stopped) {
       const deadline = Date.now() + 600;
-      while (Date.now() < deadline && isPidAlive(pid)) {
-        await new Promise((r) => setTimeout(r, 40));
-      }
+      while (Date.now() < deadline && isPidAlive(pid)) await new Promise((r) => setTimeout(r, 40));
     }
   }
-
-  let removedLock = false;
-  try {
-    await fs.unlink(lockPath);
-    removedLock = true;
-  } catch (err) {
-    if (!err || err.code !== 'ENOENT') {
-      throw err;
-    }
-  }
-
-  return {
-    lockPath,
-    foundLock: true,
-    pid,
-    stopped,
-    removedLock
-  };
+  return { lockPath, foundLock: true, pid, stopped, removedLock: await unlinkIfExists(lockPath) };
 }
 
-/**
- * Connects via loopback CDP (if Antigravity is currently running with a debug port)
- * to unregister document scripts, remove runtime bindings, and run DESTROY_EXPRESSION
- * so open Antigravity windows immediately revert to 100% stock UI without restart.
- * @param {{
- *   port?: number | string,
- *   portFile?: string,
- *   endpoint?: any,
- *   dryRun?: boolean,
- *   timeoutMs?: number
- * }} [options]
- */
 export async function revertLiveAntigravityWindows(options = {}) {
   const dryRun = Boolean(options.dryRun);
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 2000;
 
   let discovery;
   try {
-    discovery = await listPageTargets({
-      port: options.port,
-      portFile: options.portFile,
-      endpoint: options.endpoint,
-      timeoutMs
-    });
+    discovery = await listPageTargets({ port: options.port, portFile: options.portFile, endpoint: options.endpoint, timeoutMs });
   } catch (err) {
-    return {
-      connected: false,
-      revertedTargets: 0,
-      targets: [],
-      note: err instanceof Error ? err.message : String(err)
-    };
+    return { connected: false, revertedTargets: 0, targets: [], note: formatError(err) };
   }
 
-  if (!discovery.endpoint || discovery.targets.length === 0) {
-    return {
-      connected: false,
-      revertedTargets: 0,
-      targets: []
-    };
-  }
-
+  if (!discovery.endpoint || discovery.targets.length === 0) return { connected: false, revertedTargets: 0, targets: [] };
   if (dryRun) {
-    return {
-      connected: true,
-      dryRun: true,
-      revertedTargets: 0,
-      targets: discovery.targets.map((t) => ({ id: t.id, title: t.title, reverted: false }))
-    };
+    return { connected: true, dryRun: true, revertedTargets: 0, targets: discovery.targets.map((t) => ({ id: t.id, title: t.title, reverted: false })) };
   }
 
   const targetReports = [];
-
   for (const target of discovery.targets) {
     let session = null;
     try {
       session = await connectToPageTarget(target, { timeoutMs });
       await session.send('Page.enable', {}, { timeoutMs }).catch(() => {});
       await session.send('Runtime.enable', {}, { timeoutMs }).catch(() => {});
-
       const docScriptIds = await session
-        .evaluate(
-          'Array.isArray(window.__agAtelierDocScriptIds) ? window.__agAtelierDocScriptIds : []',
-          { timeoutMs }
-        )
+        .evaluate('Array.isArray(window.__agAtelierDocScriptIds) ? window.__agAtelierDocScriptIds : []', { timeoutMs })
         .catch(() => []);
-
       if (Array.isArray(docScriptIds)) {
         for (const identifier of docScriptIds) {
           if (typeof identifier === 'string' && identifier) {
-            await session
-              .send('Page.removeScriptToEvaluateOnNewDocument', { identifier }, { timeoutMs })
-              .catch(() => {});
+            await session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier }, { timeoutMs }).catch(() => {});
           }
         }
       }
-
-      await session
-        .send('Runtime.removeBinding', { name: ATELIER_BINDING_NAME }, { timeoutMs })
-        .catch(() => {});
-
+      await session.send('Runtime.removeBinding', { name: ATELIER_BINDING_NAME }, { timeoutMs }).catch(() => {});
       await session.evaluate(DESTROY_EXPRESSION, { timeoutMs });
-
-      targetReports.push({
-        id: target.id,
-        title: target.title,
-        reverted: true
-      });
+      targetReports.push({ id: target.id, title: target.title, reverted: true });
     } catch (err) {
-      targetReports.push({
-        id: target.id,
-        title: target.title,
-        reverted: false,
-        error: err instanceof Error ? err.message : String(err)
-      });
+      targetReports.push({ id: target.id, title: target.title, reverted: false, error: formatError(err) });
     } finally {
-      if (session) {
-        await session.close();
-      }
+      if (session) await session.close();
     }
   }
-
   return {
-    connected: true,
-    port: discovery.endpoint.port,
-    revertedTargets: targetReports.filter((t) => t.reverted).length,
-    targets: targetReports
+    connected: true, port: discovery.endpoint.port,
+    revertedTargets: targetReports.filter((t) => t.reverted).length, targets: targetReports
   };
 }
 
-/**
- * Removes the installed plugin directory (~/.gemini/config/plugins/antigravity-atelier) safely.
- * Refuses to delete paths whose basename is not "antigravity-atelier" unless allowCustomPluginDir is true.
- * @param {{ pluginDir?: string, homeDir?: string, dryRun?: boolean, allowCustomPluginDir?: boolean }} [options]
- */
 export async function removePluginDirectory(options = {}) {
   const dryRun = Boolean(options.dryRun);
   const targetDir = path.resolve(options.pluginDir || getDefaultPluginDir(options));
   const baseName = path.basename(targetDir);
-
   if (baseName !== 'antigravity-atelier' && !options.allowCustomPluginDir) {
-    throw new Error(
-      `Safety guard refused to remove unexpected plugin directory name "${baseName}" (${targetDir})`
-    );
+    throw new Error(`Safety guard refused to remove unexpected plugin directory name "${baseName}" (${targetDir})`);
   }
-
   let exists = false;
   try {
     const stat = await fs.stat(targetDir);
     exists = stat.isDirectory() || stat.isFile();
   } catch (err) {
-    if (!err || err.code !== 'ENOENT') {
-      throw err;
-    }
+    if (!err || err.code !== 'ENOENT') throw err;
   }
-
-  if (!exists) {
-    return { removed: false, path: targetDir, dryRun };
-  }
-
-  if (!dryRun) {
-    await fs.rm(targetDir, { recursive: true, force: true });
-  }
-
+  if (!exists) return { removed: false, path: targetDir, dryRun };
+  if (!dryRun) await fs.rm(targetDir, { recursive: true, force: true });
   return { removed: !dryRun, wouldRemove: dryRun, path: targetDir, dryRun };
 }
 
-/**
- * Executes the complete 1-Click Lossless Uninstall & Revert sequence and returns
- * a structured JSON report of every cleaned artifact.
- * @param {{
- *   homeDir?: string,
- *   configPath?: string,
- *   pluginDir?: string,
- *   lockFilePath?: string,
- *   shortcutPaths?: string[],
- *   platform?: string,
- *   env?: Record<string, string | undefined>,
- *   port?: number | string,
- *   portFile?: string,
- *   skipCdp?: boolean,
- *   skipCurrentPid?: boolean,
- *   allowCustomPluginDir?: boolean,
- *   dryRun?: boolean
- * }} [options]
- */
 export async function uninstallAtelier(options = {}) {
   const dryRun = Boolean(options.dryRun);
-  const configPath = options.configPath || (options.homeDir
-    ? path.join(options.homeDir, '.gemini', 'config', 'antigravity-atelier.json')
-    : getDefaultConfigPath());
+  const configPath = resolveConfigPath(options);
+  const watchLogPath = options.watchLogPath || getDefaultWatchLogPath({ homeDir: options.homeDir });
+  const shared = { platform: options.platform, homeDir: options.homeDir, env: options.env, dryRun };
 
-  // 1. Stop watcher daemon first so it cannot re-inject during live window revert
   const watcher = await stopWatcherDaemon({
-    lockFilePath: options.lockFilePath,
-    homeDir: options.homeDir,
-    skipCurrentPid: options.skipCurrentPid,
-    dryRun
+    lockFilePath: options.lockFilePath, homeDir: options.homeDir, skipCurrentPid: options.skipCurrentPid, dryRun
   });
-
-  // 2. Revert live open Antigravity windows via loopback CDP without restart
   const liveWindows = options.skipCdp
     ? { connected: false, skipped: true, revertedTargets: 0, targets: [] }
-    : await revertLiveAntigravityWindows({
-        port: options.port,
-        portFile: options.portFile,
-        homeDir: options.homeDir,
-        env: options.env,
-        platform: options.platform,
-        dryRun
-      });
-
-  // 3. Strip --remote-debugging-port=0 from Antigravity Windows .lnk shortcuts
-  const shortcuts = await revertShortcutsDebugFlag({
-    shortcutPaths: options.shortcutPaths,
-    platform: options.platform,
-    homeDir: options.homeDir,
-    env: options.env,
-    dryRun
-  });
-
-  // 3b. Remove transparent sign-in auto-start entry (Windows Startup .lnk or macOS LaunchAgent .plist)
+    : await revertLiveAntigravityWindows({ ...shared, port: options.port, portFile: options.portFile });
+  const shortcuts = await revertShortcutsDebugFlag({ ...shared, shortcutPaths: options.shortcutPaths });
   const startupAutoStart = await removeStartupAutoStart({
-    platform: options.platform,
-    homeDir: options.homeDir,
-    env: options.env,
-    startupDir: options.startupDir,
-    startupShortcutPath: options.startupShortcutPath,
-    dryRun
+    ...shared, startupDir: options.startupDir, startupShortcutPath: options.startupShortcutPath
   });
-
-  // 3c. Remove macOS launcher wrapper app (~/Applications/Antigravity Atelier.app) if present
   const macLauncherApp = await removeMacLauncherApp({
-    platform: options.platform,
-    homeDir: options.homeDir,
-    macLauncherAppPath: options.macLauncherAppPath,
-    allowCustomLauncherPath: options.allowCustomLauncherPath,
-    dryRun
+    platform: options.platform, homeDir: options.homeDir,
+    macLauncherAppPath: options.macLauncherAppPath, allowCustomLauncherPath: options.allowCustomLauncherPath, dryRun
   });
-
-  // 4. Remove ~/.gemini/config/antigravity-atelier.json
-  let configFile;
-  if (dryRun) {
-    const exists = fsSync.existsSync(configPath);
-    configFile = { removed: false, wouldRemove: exists, path: configPath, dryRun: true };
-  } else {
-    configFile = await removeConfigFile(configPath);
-  }
-
-  // 5. Remove ~/.gemini/config/antigravity-atelier-watch.log if present
-  const watchLogPath = options.watchLogPath || getDefaultWatchLogPath({ homeDir: options.homeDir });
-  let watchLog;
-  if (dryRun) {
-    const exists = fsSync.existsSync(watchLogPath);
-    watchLog = { removed: false, wouldRemove: exists, path: watchLogPath, dryRun: true };
-  } else {
-    let removedLog = false;
-    try {
-      await fs.unlink(watchLogPath);
-      removedLog = true;
-    } catch (err) {
-      if (!err || err.code !== 'ENOENT') {
-        throw err;
-      }
-    }
-    watchLog = { removed: removedLog, wouldRemove: false, path: watchLogPath, dryRun: false };
-  }
-
-  // 6. Remove ~/.gemini/config/plugins/antigravity-atelier
+  const configFile = dryRun
+    ? { removed: false, wouldRemove: fsSync.existsSync(configPath), path: configPath, dryRun: true }
+    : await removeConfigFile(configPath);
+  const watchLog = dryRun
+    ? { removed: false, wouldRemove: fsSync.existsSync(watchLogPath), path: watchLogPath, dryRun: true }
+    : { removed: await unlinkIfExists(watchLogPath), wouldRemove: false, path: watchLogPath, dryRun: false };
   const pluginDir = await removePluginDirectory({
-    pluginDir: options.pluginDir,
-    homeDir: options.homeDir,
-    allowCustomPluginDir: options.allowCustomPluginDir,
-    dryRun
+    pluginDir: options.pluginDir, homeDir: options.homeDir, allowCustomPluginDir: options.allowCustomPluginDir, dryRun
   });
 
   return {
-    ok: true,
-    dryRun,
-    timestamp: new Date().toISOString(),
-    watcher,
-    liveWindows,
-    shortcuts,
-    startupAutoStart,
-    macLauncherApp,
-    configFile,
-    watchLog,
-    pluginDir
+    ok: true, dryRun, timestamp: new Date().toISOString(),
+    watcher, liveWindows, shortcuts, startupAutoStart, macLauncherApp, configFile, watchLog, pluginDir
   };
 }
 

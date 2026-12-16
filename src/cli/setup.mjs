@@ -1,14 +1,8 @@
 /**
  * Antigravity Atelier — Local Loopback GUI Setup & Uninstall Server
  *
- * Usage:
- *   Atelier Setup.cmd
- *   npm run setup
- *   node src/cli/setup.mjs [--port=N] [--no-open] [--help]
- *
  * Strictly binds 127.0.0.1 only, protects every mutating endpoint with a
- * per-session random CSRF token and loopback Host/Origin checks, and opens
- * the user's default browser cleanly with zero AV redlines.
+ * per-session random CSRF token and loopback Host/Origin checks.
  */
 
 import { spawn } from 'node:child_process';
@@ -19,48 +13,23 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getInstallStatus, installAtelier, runDoctorDiagnostics } from './install.mjs';
 import { startAtelierWatcher, stopAtelierWatcher } from './start.mjs';
-import { uninstallAtelier } from '../runtime/uninstall.mjs';
+import { formatError, parseCliFlags, runCliIfMain, uninstallAtelier } from '../runtime/uninstall.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT_DIR = path.resolve(__dirname, '..', '..');
 const SETUP_HTML_PATH = path.join(__dirname, 'setup-ui.html');
 
 export const SETUP_HOST = '127.0.0.1';
 const MAX_BODY_BYTES = 8192;
 
-/**
- * Parses CLI flags for setup.mjs.
- * @param {string[]} argv
- */
-export function parseSetupArgs(argv = process.argv.slice(2)) {
-  const parsed = {
-    port: 0,
-    openBrowser: true,
-    help: false
-  };
+export const parseSetupArgs = (argv) =>
+  parseCliFlags(argv, { port: 0, openBrowser: true, help: false }, { '--no-open': ['openBrowser', false] }, (raw) => {
+    const n = Number.parseInt(raw, 10);
+    return Number.isInteger(n) && n >= 0 && n <= 65535 ? n : undefined;
+  });
 
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--no-open') {
-      parsed.openBrowser = false;
-    } else if (arg === '--help' || arg === '-h') {
-      parsed.help = true;
-    } else if (arg.startsWith('--port=')) {
-      const n = Number.parseInt(arg.slice('--port='.length), 10);
-      if (Number.isInteger(n) && n >= 0 && n <= 65535) {
-        parsed.port = n;
-      }
-    }
-  }
-
-  return parsed;
-}
-
-function isLoopbackHeader(value) {
-  if (!value) return true;
-  return /^(?:https?:\/\/)?(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(String(value).trim());
-}
+const isLoopbackHeader = (value) =>
+  !value || /^(?:https?:\/\/)?(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(String(value).trim());
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -68,210 +37,93 @@ function readJsonBody(req) {
     let total = 0;
     req.on('data', (chunk) => {
       total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
-        reject(new Error('Request payload too large'));
-        req.destroy();
-        return;
-      }
+      if (total > MAX_BODY_BYTES) { req.destroy(); return reject(new Error('Request payload too large')); }
       chunks.push(chunk);
     });
     req.on('end', () => {
-      if (chunks.length === 0) {
-        resolve({});
-        return;
-      }
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        reject(new Error('Invalid JSON body'));
-      }
+      if (chunks.length === 0) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      catch { reject(new Error('Invalid JSON body')); }
     });
     req.on('error', reject);
   });
 }
 
-function sendJson(res, statusCode, payload) {
-  const body = JSON.stringify(payload);
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff'
-  });
+function sendResponse(res, statusCode, contentType, body) {
+  res.writeHead(statusCode, { 'Content-Type': contentType, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
   res.end(body);
 }
 
-/**
- * Opens a loopback URL in the system default browser without hidden shells or AV redlines.
- * @param {string} url
- */
+const sendJson = (res, statusCode, payload) =>
+  sendResponse(res, statusCode, 'application/json; charset=utf-8', JSON.stringify(payload));
+
 export function openInDefaultBrowser(url) {
-  if (!/^http:\/\/127\.0\.0\.1:\d+\/?$/i.test(url)) {
-    return;
-  }
+  if (!/^http:\/\/127\.0\.0\.1:\d+\/?$/i.test(url)) return;
   try {
-    let child;
-    if (process.platform === 'win32') {
-      child = spawn('cmd.exe', ['/c', 'start', '""', url], {
-        stdio: 'ignore',
-        detached: true,
-        windowsHide: true
-      });
-    } else if (process.platform === 'darwin') {
-      child = spawn('open', [url], { stdio: 'ignore', detached: true });
-    } else {
-      child = spawn('xdg-open', [url], { stdio: 'ignore', detached: true });
-    }
-    child.unref();
-  } catch {
-    // Non-fatal: URL is still printed to stdout.
-  }
+    const [cmd, args, opts] = process.platform === 'win32'
+      ? ['cmd.exe', ['/c', 'start', '""', url], { stdio: 'ignore', detached: true, windowsHide: true }]
+      : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { stdio: 'ignore', detached: true }];
+    spawn(cmd, args, opts).unref();
+  } catch {}
 }
 
-/**
- * Starts the local loopback Setup GUI server.
- * @param {{
- *   port?: number,
- *   rootDir?: string,
- *   homeDir?: string,
- *   shortcutPaths?: string[],
- *   skipCdp?: boolean,
- *   openBrowser?: boolean,
- *   onShutdown?: () => void
- * }} [options]
- */
 export async function startSetupServer(options = {}) {
   const port = Number.isInteger(options.port) ? options.port : 0;
   const rootDir = path.resolve(options.rootDir || DEFAULT_ROOT_DIR);
   const setupToken = crypto.randomBytes(16).toString('hex');
-  const rawHtml = await fs.readFile(SETUP_HTML_PATH, 'utf8');
-  const html = rawHtml.replace('__ATELIER_SETUP_TOKEN__', setupToken);
+  const html = (await fs.readFile(SETUP_HTML_PATH, 'utf8')).replace('__ATELIER_SETUP_TOKEN__', setupToken);
 
+  const sharedTargets = {
+    platform: options.platform, homeDir: options.homeDir, shortcutPaths: options.shortcutPaths,
+    startupDir: options.startupDir, startupShortcutPath: options.startupShortcutPath, macLauncherAppPath: options.macLauncherAppPath
+  };
   const envOpts = {
-    rootDir,
-    platform: options.platform,
-    homeDir: options.homeDir,
-    configPath: options.configPath,
-    pluginDir: options.pluginDir,
-    lockFilePath: options.lockFilePath,
-    watchLogPath: options.watchLogPath,
-    shortcutPaths: options.shortcutPaths,
-    startupDir: options.startupDir,
-    startupShortcutPath: options.startupShortcutPath,
-    macLauncherAppPath: options.macLauncherAppPath,
-    antigravityAppPath: options.antigravityAppPath,
-    portFile: options.portFile,
+    ...sharedTargets, rootDir, configPath: options.configPath, pluginDir: options.pluginDir,
+    lockFilePath: options.lockFilePath, watchLogPath: options.watchLogPath,
+    antigravityAppPath: options.antigravityAppPath, portFile: options.portFile,
     ...(options.cdpPort !== undefined ? { port: options.cdpPort } : {}),
     skipCdp: Boolean(options.skipCdp)
   };
 
   let closing = false;
+  const postHandlers = {
+    '/api/install': (body) => installAtelier({
+      ...sharedTargets, rootDir, antigravityAppPath: options.antigravityAppPath,
+      patchShortcuts: body.patchShortcuts !== false, enableStartup: body.enableStartup !== false,
+      injectIfLive: !options.skipCdp, startWatcher: body.startWatcher !== false, restartIfRunning: true
+    }),
+    '/api/watcher/start': () => startAtelierWatcher({ rootDir, homeDir: options.homeDir, mode: 'background' }),
+    '/api/watcher/stop': () => stopAtelierWatcher({ homeDir: options.homeDir }),
+    '/api/uninstall': () => uninstallAtelier({ ...sharedTargets, skipCdp: Boolean(options.skipCdp), dryRun: false })
+  };
+
   const server = http.createServer(async (req, res) => {
     try {
       if (!isLoopbackHeader(req.headers.host) || !isLoopbackHeader(req.headers.origin)) {
-        sendJson(res, 403, { ok: false, error: 'Forbidden host or origin' });
-        return;
+        return sendJson(res, 403, { ok: false, error: 'Forbidden host or origin' });
       }
+      const { pathname } = new URL(req.url || '/', `http://${SETUP_HOST}`);
 
-      const urlObj = new URL(req.url || '/', `http://${SETUP_HOST}`);
-      const pathname = urlObj.pathname;
-
-      if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff'
-        });
-        res.end(html);
-        return;
-      }
-
-      if (req.method === 'GET' && pathname === '/api/status') {
-        const status = await getInstallStatus(envOpts);
-        sendJson(res, 200, { ok: true, status });
-        return;
-      }
-
-      if (req.method === 'GET' && pathname === '/api/doctor') {
-        const doctor = await runDoctorDiagnostics(envOpts);
-        sendJson(res, 200, { ok: true, doctor });
-        return;
+      if (req.method === 'GET') {
+        if (pathname === '/' || pathname === '/index.html') return sendResponse(res, 200, 'text/html; charset=utf-8', html);
+        if (pathname === '/api/status') return sendJson(res, 200, { ok: true, status: await getInstallStatus(envOpts) });
+        if (pathname === '/api/doctor') return sendJson(res, 200, { ok: true, doctor: await runDoctorDiagnostics(envOpts) });
       }
 
       if (req.method === 'POST' && pathname.startsWith('/api/')) {
-        const provided = String(req.headers['x-atelier-setup-token'] || '');
-        if (!provided || provided !== setupToken) {
-          sendJson(res, 403, { ok: false, error: 'Invalid setup session token' });
-          return;
+        if (String(req.headers['x-atelier-setup-token'] || '') !== setupToken) {
+          return sendJson(res, 403, { ok: false, error: 'Invalid setup session token' });
         }
-
         const body = await readJsonBody(req);
-
-        if (pathname === '/api/install') {
-          const report = await installAtelier({
-            rootDir,
-            platform: options.platform,
-            homeDir: options.homeDir,
-            shortcutPaths: options.shortcutPaths,
-            startupDir: options.startupDir,
-            startupShortcutPath: options.startupShortcutPath,
-            macLauncherAppPath: options.macLauncherAppPath,
-            antigravityAppPath: options.antigravityAppPath,
-            patchShortcuts: body.patchShortcuts !== false,
-            enableStartup: body.enableStartup !== false,
-            injectIfLive: !options.skipCdp,
-            startWatcher: body.startWatcher !== false,
-            restartIfRunning: true
-          });
-          const status = await getInstallStatus(envOpts);
-          sendJson(res, 200, { ok: true, report, status });
-          return;
+        if (Object.hasOwn(postHandlers, pathname)) {
+          const report = await postHandlers[pathname](body);
+          return sendJson(res, 200, { ok: true, report, status: await getInstallStatus(envOpts) });
         }
-
-        if (pathname === '/api/watcher/start') {
-          const report = await startAtelierWatcher({
-            rootDir,
-            homeDir: options.homeDir,
-            mode: 'background'
-          });
-          const status = await getInstallStatus(envOpts);
-          sendJson(res, 200, { ok: true, report, status });
-          return;
-        }
-
-        if (pathname === '/api/watcher/stop') {
-          const report = await stopAtelierWatcher({ homeDir: options.homeDir });
-          const status = await getInstallStatus(envOpts);
-          sendJson(res, 200, { ok: true, report, status });
-          return;
-        }
-
-        if (pathname === '/api/uninstall') {
-          const report = await uninstallAtelier({
-            platform: options.platform,
-            homeDir: options.homeDir,
-            shortcutPaths: options.shortcutPaths,
-            startupDir: options.startupDir,
-            startupShortcutPath: options.startupShortcutPath,
-            macLauncherAppPath: options.macLauncherAppPath,
-            skipCdp: Boolean(options.skipCdp),
-            dryRun: false
-          });
-          const status = await getInstallStatus(envOpts);
-          sendJson(res, 200, { ok: true, report, status });
-          return;
-        }
-
         if (pathname === '/api/shutdown') {
           sendJson(res, 200, { ok: true, closing: true });
           if (!closing) {
             closing = true;
-            setTimeout(() => {
-              server.close(() => {
-                if (typeof options.onShutdown === 'function') {
-                  options.onShutdown();
-                }
-              });
-            }, 80);
+            setTimeout(() => server.close(() => { if (typeof options.onShutdown === 'function') options.onShutdown(); }), 80);
           }
           return;
         }
@@ -279,81 +131,42 @@ export async function startSetupServer(options = {}) {
 
       sendJson(res, 404, { ok: false, error: 'Not found' });
     } catch (err) {
-      sendJson(res, 500, {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err)
-      });
+      sendJson(res, 500, { ok: false, error: formatError(err) });
     }
   });
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, SETUP_HOST, () => {
-      server.off('error', reject);
-      resolve();
-    });
+    server.listen(port, SETUP_HOST, () => { server.off('error', reject); resolve(); });
   });
 
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
   const url = `http://${SETUP_HOST}:${actualPort}/`;
-
-  if (options.openBrowser) {
-    openInDefaultBrowser(url);
-  }
-
-  return {
-    server,
-    port: actualPort,
-    url,
-    token: setupToken
-  };
+  if (options.openBrowser) openInDefaultBrowser(url);
+  return { server, port: actualPort, url, token: setupToken };
 }
 
 async function runCli() {
   const args = parseSetupArgs(process.argv.slice(2));
   if (args.help) {
-    process.stdout.write(
-      [
-        'Antigravity Atelier — Local GUI Setup Wizard',
-        'Usage:',
-        '  Atelier Setup.cmd      (Windows)',
-        '  Atelier Setup.command  (macOS)',
-        '  npm run setup',
-        '  node src/cli/setup.mjs [--port=N] [--no-open]',
-        ''
-      ].join('\n')
-    );
+    process.stdout.write([
+      'Antigravity Atelier — Local GUI Setup Wizard', 'Usage:',
+      '  Atelier Setup.cmd      (Windows)', '  Atelier Setup.command  (macOS)',
+      '  npm run setup', '  node src/cli/setup.mjs [--port=N] [--no-open]', ''
+    ].join('\n'));
     return;
   }
 
   const instance = await startSetupServer({
     port: args.port,
     openBrowser: args.openBrowser,
-    onShutdown: () => {
-      process.stdout.write('[Atelier Setup] Closed.\n');
-      process.exit(0);
-    }
+    onShutdown: () => { process.stdout.write('[Atelier Setup] Closed.\n'); process.exit(0); }
   });
-
-  process.stdout.write(`ATELIER_SETUP_URL=${instance.url}\n`);
-  process.stdout.write('Opening Antigravity Atelier Setup in your browser. Press Ctrl+C to close.\n');
-
-  const stop = () => {
-    instance.server.close(() => process.exit(0));
-  };
+  process.stdout.write(`ATELIER_SETUP_URL=${instance.url}\nOpening Antigravity Atelier Setup in your browser. Press Ctrl+C to close.\n`);
+  const stop = () => instance.server.close(() => process.exit(0));
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
 }
 
-const isDirectExecution =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
-
-if (isDirectExecution) {
-  runCli().catch((err) => {
-    process.stderr.write(
-      `[Atelier Setup] Error: ${err instanceof Error ? err.message : String(err)}\n`
-    );
-    process.exitCode = 1;
-  });
-}
+runCliIfMain(import.meta.url, runCli, '[Atelier Setup] Error');

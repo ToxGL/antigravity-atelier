@@ -1,10 +1,4 @@
-/**
- * Antigravity Atelier — Minimal Zero-Dependency Loopback CDP Client
- *
- * Strictly binds and connects to 127.0.0.1 only, discovers Antigravity's
- * DevToolsActivePort (or explicit --port), enumerates eligible renderer page
- * targets, and enforces a runtime CDP domain allowlist (Page.*, Runtime.*, Target.*).
- */
+/** Antigravity Atelier — Zero-Dependency Loopback CDP Client (strict 127.0.0.1 + Page/Runtime/Target allowlist). */
 
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -15,109 +9,55 @@ export const LOOPBACK_HOST = '127.0.0.1';
 export const ALLOWED_CDP_DOMAINS = Object.freeze(['Page', 'Runtime', 'Target']);
 
 const CDP_METHOD_RE = /^([A-Za-z]+)\.([A-Za-z0-9_]+)$/;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const BLOCKED_TARGET_PREFIXES = [
+  'devtools://', 'chrome-devtools://', 'chrome-extension://', 'chrome://',
+  'chrome-untrusted://', 'plugin://', 'view-source:', 'javascript:', 'data:', 'blob:'
+];
+const NON_HTML_FILE_EXT_RE = /\.(?:pdf|png|jpe?g|gif|webp|avif|svg|ico|mp4|webm|mp3|wav|ogg|json|xml|txt|zip|wasm)$/i;
+const INELIGIBLE_LOOPBACK_PATH_RE = /(?:^\/(?:workers|api|mcp|voice|plugin)(?:\/|$)|\.pdf$)/i;
 
-/**
- * Checks whether a CDP method string is permitted by the runtime allowlist.
- * Only Page.*, Runtime.*, and Target.* are permitted (plus Browser.close when explicitly opted in).
- * @param {string} method
- * @param {{ allowBrowserClose?: boolean }} [options]
- * @returns {boolean}
- */
 export function isAllowedCdpMethod(method, options = {}) {
-  if (typeof method !== 'string') {
-    return false;
-  }
+  if (typeof method !== 'string') return false;
   const match = CDP_METHOD_RE.exec(method);
-  if (!match) {
-    return false;
-  }
-  const domain = match[1];
-  const action = match[2];
-  if (ALLOWED_CDP_DOMAINS.includes(domain)) {
-    return true;
-  }
-  if (Boolean(options?.allowBrowserClose) && domain === 'Browser' && action === 'close') {
-    return true;
-  }
-  return false;
+  if (!match) return false;
+  const [, domain, action] = match;
+  return ALLOWED_CDP_DOMAINS.includes(domain) || (Boolean(options?.allowBrowserClose) && domain === 'Browser' && action === 'close');
 }
 
-/**
- * Throws ERR_CDP_METHOD_DISALLOWED if a method is outside the strict allowlist.
- * @param {string} method
- * @param {{ allowBrowserClose?: boolean }} [options]
- */
 export function assertAllowedCdpMethod(method, options = {}) {
   if (!isAllowedCdpMethod(method, options)) {
-    const err = new Error(
-      `Disallowed CDP method "${String(method)}". Only Page.*, Runtime.*, and Target.* are permitted.`
-    );
+    const err = new Error(`Disallowed CDP method "${String(method)}". Only Page.*, Runtime.*, and Target.* are permitted.`);
     err.code = 'ERR_CDP_METHOD_DISALLOWED';
     throw err;
   }
 }
 
-/**
- * Validates and normalizes a loopback HTTP or WebSocket URL to 127.0.0.1.
- * Rejects any non-loopback host or unexpected protocol.
- * @param {string} rawUrl
- * @param {'ws' | 'http'} [expectedKind]
- * @returns {string}
- */
 export function normalizeLoopbackUrl(rawUrl, expectedKind = 'ws') {
-  if (typeof rawUrl !== 'string' || rawUrl.length === 0) {
-    throw new Error('Expected a non-empty loopback URL');
-  }
+  if (typeof rawUrl !== 'string' || !rawUrl) throw new Error('Expected a non-empty loopback URL');
   const parsed = new URL(rawUrl);
-  const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
-  if (!isLoopback) {
+  if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
     const err = new Error(`Refusing non-loopback CDP host "${parsed.hostname}"`);
     err.code = 'ERR_NON_LOOPBACK_CDP';
     throw err;
   }
-  if (expectedKind === 'ws' && parsed.protocol !== 'ws:') {
-    throw new Error(`Expected ws: loopback protocol, received "${parsed.protocol}"`);
-  }
-  if (expectedKind === 'http' && parsed.protocol !== 'http:') {
-    throw new Error(`Expected http: loopback protocol, received "${parsed.protocol}"`);
+  if ((expectedKind === 'ws' && parsed.protocol !== 'ws:') || (expectedKind === 'http' && parsed.protocol !== 'http:')) {
+    throw new Error(`Expected ${expectedKind}: loopback protocol, received "${parsed.protocol}"`);
   }
   parsed.hostname = LOOPBACK_HOST;
   return parsed.toString();
 }
 
-/**
- * Parses Chromium's two-line DevToolsActivePort file content.
- * @param {string} rawText
- * @returns {{ port: number, wsPath: string } | null}
- */
 export function parseDevToolsActivePort(rawText) {
-  if (typeof rawText !== 'string') {
-    return null;
-  }
-  const lines = rawText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-
-  if (lines.length === 0) {
-    return null;
-  }
-
+  if (typeof rawText !== 'string') return null;
+  const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return null;
   const port = Number.parseInt(lines[0], 10);
-  if (!Number.isInteger(port) || port < 1 || port > 65535 || String(port) !== lines[0]) {
-    return null;
-  }
-
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || String(port) !== lines[0]) return null;
   const rawPath = lines[1] || '/devtools/browser';
-  const wsPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
-  return { port, wsPath };
+  return { port, wsPath: rawPath.startsWith('/') ? rawPath : `/${rawPath}` };
 }
 
-/**
- * Returns candidate paths for Antigravity's DevToolsActivePort file across platforms.
- * @param {{ platform?: string, homeDir?: string, env?: Record<string, string | undefined> }} [options]
- * @returns {string[]}
- */
 export function getCandidateDevToolsPortFiles(options = {}) {
   const platform = options.platform || process.platform;
   const homeDir = options.homeDir || os.homedir();
@@ -128,54 +68,36 @@ export function getCandidateDevToolsPortFiles(options = {}) {
     candidates.push(env.AG_ATELIER_DEVTOOLS_PORT_FILE.trim());
   }
 
+  let roots;
   if (platform === 'win32') {
     const appData = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
     const localAppData = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
-    candidates.push(path.join(appData, 'Antigravity', 'DevToolsActivePort'));
-    candidates.push(path.join(localAppData, 'Antigravity', 'DevToolsActivePort'));
-    candidates.push(path.join(localAppData, 'antigravity', 'DevToolsActivePort'));
+    roots = [[appData, 'Antigravity'], [localAppData, 'Antigravity'], [localAppData, 'antigravity']];
   } else if (platform === 'darwin') {
     const appSupport = path.join(homeDir, 'Library', 'Application Support');
-    candidates.push(path.join(appSupport, 'Antigravity', 'DevToolsActivePort'));
-    candidates.push(path.join(appSupport, 'antigravity', 'DevToolsActivePort'));
-    candidates.push(path.join(appSupport, 'Google', 'Antigravity', 'DevToolsActivePort'));
+    roots = [[appSupport, 'Antigravity'], [appSupport, 'antigravity'], [appSupport, 'Google', 'Antigravity']];
   } else {
-    const xdgConfig = env.XDG_CONFIG_HOME || path.join(homeDir, '.config');
-    candidates.push(path.join(xdgConfig, 'Antigravity', 'DevToolsActivePort'));
-    candidates.push(path.join(xdgConfig, 'antigravity', 'DevToolsActivePort'));
+    const xdg = env.XDG_CONFIG_HOME || path.join(homeDir, '.config');
+    roots = [[xdg, 'Antigravity'], [xdg, 'antigravity']];
   }
 
+  for (const parts of roots) candidates.push(path.join(...parts, 'DevToolsActivePort'));
   return [...new Set(candidates)];
 }
 
-/**
- * Discovers Antigravity's active loopback CDP port and optional browser WebSocket path.
- * @param {{ port?: number | string, portFile?: string, platform?: string, homeDir?: string, env?: Record<string, string | undefined> }} [options]
- * @returns {Promise<{ host: string, port: number, wsPath: string | null, browserWsUrl: string | null, source: string } | null>}
- */
 export async function discoverCdpEndpoint(options = {}) {
   if (options.port !== undefined && options.port !== null && options.port !== '') {
-    const parsedPort = Number.parseInt(String(options.port), 10);
-    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+    const port = Number.parseInt(String(options.port), 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error(`Invalid CDP port: ${String(options.port)}`);
     }
-    return {
-      host: LOOPBACK_HOST,
-      port: parsedPort,
-      wsPath: null,
-      browserWsUrl: null,
-      source: 'explicit-port'
-    };
+    return { host: LOOPBACK_HOST, port, wsPath: null, browserWsUrl: null, source: 'explicit-port' };
   }
 
-  const files = options.portFile
-    ? [options.portFile]
-    : getCandidateDevToolsPortFiles(options);
-
+  const files = options.portFile ? [options.portFile] : getCandidateDevToolsPortFiles(options);
   for (const filePath of files) {
     try {
-      const content = await fs.readFile(filePath, 'utf8');
-      const parsed = parseDevToolsActivePort(content);
+      const parsed = parseDevToolsActivePort(await fs.readFile(filePath, 'utf8'));
       if (parsed) {
         const cleanPath = parsed.wsPath.replace(/^\/+/, '');
         return {
@@ -186,25 +108,14 @@ export async function discoverCdpEndpoint(options = {}) {
           source: filePath
         };
       }
-    } catch {
-      // Continue scanning next candidate location.
-    }
+    } catch {}
   }
-
   return null;
 }
 
-/**
- * Performs a loopback-only HTTP GET returning parsed JSON.
- * @param {number} port
- * @param {string} pathname
- * @param {number} [timeoutMs]
- * @returns {Promise<unknown>}
- */
 function fetchLoopbackJson(port, pathname, timeoutMs = 2000) {
   const cleanPath = String(pathname || '').replace(/^\/+/, '');
   const url = normalizeLoopbackUrl(`http://127.0.0.1:${port}/${cleanPath}`, 'http');
-
   return new Promise((resolve, reject) => {
     const req = http.get(url, { timeout: timeoutMs }, (res) => {
       if (res.statusCode !== 200) {
@@ -213,98 +124,34 @@ function fetchLoopbackJson(port, pathname, timeoutMs = 2000) {
         return;
       }
       const chunks = [];
-      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
-        try {
-          const text = Buffer.concat(chunks).toString('utf8');
-          resolve(JSON.parse(text));
-        } catch (err) {
-          reject(err);
-        }
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch (err) { reject(err); }
       });
     });
-
-    req.on('timeout', () => {
-      req.destroy(new Error(`Timeout connecting to ${url}`));
-    });
+    req.on('timeout', () => req.destroy(new Error(`Timeout connecting to ${url}`)));
     req.on('error', reject);
   });
 }
 
-const NON_HTML_FILE_EXT_RE = /\.(?:pdf|png|jpe?g|gif|webp|avif|svg|ico|mp4|webm|mp3|wav|ogg|json|xml|txt|zip|wasm)$/i;
-const INELIGIBLE_LOOPBACK_PATH_RE = /(?:^\/(?:workers|api|mcp|voice|plugin)(?:\/|$)|\.pdf$)/i;
-
-/**
- * Determines whether a CDP target descriptor represents an eligible Antigravity renderer window.
- * Excludes DevTools frames, extension background pages, blank/pre-warmed WebContentsView targets,
- * plugin sidecars, external browser tabs, PDF documents, and non-page targets.
- * @param {{ type?: string, url?: string, title?: string }} target
- * @returns {boolean}
- */
 export function isEligiblePageTarget(target) {
-  if (!target || typeof target !== 'object') {
-    return false;
-  }
-  if (target.type !== 'page') {
-    return false;
-  }
+  if (!target || typeof target !== 'object' || target.type !== 'page') return false;
   const url = typeof target.url === 'string' ? target.url.trim() : '';
-  if (!url) {
-    return false;
-  }
-  if (
-    url.startsWith('devtools://') ||
-    url.startsWith('chrome-devtools://') ||
-    url.startsWith('chrome-extension://') ||
-    url.startsWith('chrome://') ||
-    url.startsWith('chrome-untrusted://') ||
-    url.startsWith('plugin://') ||
-    url.startsWith('view-source:') ||
-    url.startsWith('javascript:') ||
-    url.startsWith('data:') ||
-    url.startsWith('blob:') ||
-    url === 'about:blank'
-  ) {
-    return false;
-  }
+  if (!url || url === 'about:blank' || BLOCKED_TARGET_PREFIXES.some((p) => url.startsWith(p))) return false;
   if (url.startsWith('file://')) {
-    try {
-      const parsed = new URL(url);
-      if (NON_HTML_FILE_EXT_RE.test(parsed.pathname)) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-    return true;
+    try { return !NON_HTML_FILE_EXT_RE.test(new URL(url).pathname); } catch { return false; }
   }
   if (url.startsWith('http://') || url.startsWith('https://')) {
     try {
       const parsed = new URL(url);
-      const host = parsed.hostname.toLowerCase();
-      if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]' && host !== '::1') {
-        return false;
-      }
-      if (INELIGIBLE_LOOPBACK_PATH_RE.test(parsed.pathname)) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-    return true;
+      return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) && !INELIGIBLE_LOOPBACK_PATH_RE.test(parsed.pathname);
+    } catch { return false; }
   }
   return false;
 }
 
-/**
- * Minimal zero-dependency Chrome DevTools Protocol session over built-in WebSocket.
- * Supports both direct target WebSockets and flattened Target.attachToTarget sessions.
- */
 export class CdpSession {
-  /**
-   * @param {WebSocket} ws
-   * @param {{ allowBrowserClose?: boolean, sessionId?: string | null, ownsSocket?: boolean, parentSession?: CdpSession | null, targetId?: string | null }} [options]
-   */
   constructor(ws, options = {}) {
     this._ws = ws;
     this.allowBrowserClose = Boolean(options.allowBrowserClose);
@@ -316,18 +163,9 @@ export class CdpSession {
     this._pending = new Map();
     this._listeners = new Map();
     this._closed = false;
-
-    if (this._ownsSocket) {
-      this._bindSocketEvents();
-    }
+    if (this._ownsSocket) this._bindSocketEvents();
   }
 
-  /**
-   * Opens a loopback WebSocket connection and returns a ready CdpSession.
-   * @param {string} wsUrl
-   * @param {{ timeoutMs?: number, allowBrowserClose?: boolean }} [options]
-   * @returns {Promise<CdpSession>}
-   */
   static connect(wsUrl, options = {}) {
     const safeUrl = normalizeLoopbackUrl(wsUrl, 'ws');
     const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 4000;
@@ -339,35 +177,20 @@ export class CdpSession {
     return new Promise((resolve, reject) => {
       let settled = false;
       const ws = new WebSocketCtor(safeUrl);
-
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try {
-          ws.close();
-        } catch {
-          // Ignore close errors after timeout.
-        }
-        reject(new Error(`Timed out connecting to CDP WebSocket ${safeUrl}`));
-      }, timeoutMs);
-
-      const onOpen = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        ws.removeEventListener('error', onError);
-        resolve(new CdpSession(ws, { allowBrowserClose: options.allowBrowserClose }));
-      };
-
-      const onError = (event) => {
+      const done = (fn, arg) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         ws.removeEventListener('open', onOpen);
-        const detail = event?.error?.message || event?.message || 'WebSocket connection error';
-        reject(new Error(`CDP WebSocket failed (${safeUrl}): ${detail}`));
+        ws.removeEventListener('error', onError);
+        fn(arg);
       };
-
+      const timer = setTimeout(() => {
+        try { ws.close(); } catch {}
+        done(reject, new Error(`Timed out connecting to CDP WebSocket ${safeUrl}`));
+      }, timeoutMs);
+      const onOpen = () => done(resolve, new CdpSession(ws, { allowBrowserClose: options.allowBrowserClose }));
+      const onError = (ev) => done(reject, new Error(`CDP WebSocket failed (${safeUrl}): ${ev?.error?.message || ev?.message || 'WebSocket connection error'}`));
       ws.addEventListener('open', onOpen, { once: true });
       ws.addEventListener('error', onError, { once: true });
     });
@@ -375,63 +198,36 @@ export class CdpSession {
 
   _bindSocketEvents() {
     this._childSessions = new Map();
-
-    this._onMessage = (event) => {
+    this._onMessage = (ev) => {
       let payload;
       try {
-        const raw = typeof event.data === 'string'
-          ? event.data
-          : Buffer.from(event.data).toString('utf8');
-        payload = JSON.parse(raw);
-      } catch {
-        return;
-      }
-
-      if (payload && typeof payload.sessionId === 'string' && this._childSessions.has(payload.sessionId)) {
-        const child = this._childSessions.get(payload.sessionId);
-        child._handleIncomingPayload(payload);
-        return;
-      }
-
-      this._handleIncomingPayload(payload);
+        payload = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8'));
+      } catch { return; }
+      const child = typeof payload?.sessionId === 'string' ? this._childSessions.get(payload.sessionId) : null;
+      (child || this)._handleIncomingPayload(payload);
     };
-
     this._onClose = () => {
       this._handleSocketClosed('CDP WebSocket closed');
-      for (const child of this._childSessions.values()) {
-        child._handleSocketClosed('Parent CDP WebSocket closed');
-      }
+      for (const child of this._childSessions.values()) child._handleSocketClosed('Parent CDP WebSocket closed');
       this._childSessions.clear();
     };
-
     this._ws.addEventListener('message', this._onMessage);
     this._ws.addEventListener('close', this._onClose);
   }
 
   _allocateId() {
-    if (this._parentSession) {
-      return this._parentSession._allocateId();
-    }
-    const id = this._nextId;
-    this._nextId += 1;
-    return id;
+    return this._parentSession ? this._parentSession._allocateId() : this._nextId++;
   }
 
   _handleIncomingPayload(payload) {
-    if (!payload || typeof payload !== 'object') {
-      return;
-    }
-
+    if (!payload || typeof payload !== 'object') return;
     if (typeof payload.id === 'number') {
       const entry = this._pending.get(payload.id);
       if (!entry) return;
       this._pending.delete(payload.id);
       clearTimeout(entry.timer);
-
       if (payload.error) {
-        const err = new Error(
-          `CDP ${entry.method} error (${payload.error.code}): ${payload.error.message}`
-        );
+        const err = new Error(`CDP ${entry.method} error (${payload.error.code}): ${payload.error.message}`);
         err.cdpError = payload.error;
         entry.reject(err);
       } else {
@@ -439,10 +235,7 @@ export class CdpSession {
       }
       return;
     }
-
-    if (typeof payload.method === 'string') {
-      this._emit(payload.method, payload.params ?? {});
-    }
+    if (typeof payload.method === 'string') this._emit(payload.method, payload.params ?? {});
   }
 
   _handleSocketClosed(reason) {
@@ -458,99 +251,51 @@ export class CdpSession {
 
   _emit(eventName, params) {
     const set = this._listeners.get(eventName);
-    if (!set || set.size === 0) return;
+    if (!set?.size) return;
     for (const handler of [...set]) {
-      try {
-        handler(params);
-      } catch {
-        // Prevent listener errors from tearing down the CDP transport loop.
-      }
+      try { handler(params); } catch {}
     }
   }
 
-  /**
-   * Registers an event listener for a CDP event (e.g. "Runtime.bindingCalled" or "close").
-   * Returns an unsubscribe function.
-   * @param {string} eventName
-   * @param {(params: any) => void} handler
-   * @returns {() => void}
-   */
   on(eventName, handler) {
-    if (typeof eventName !== 'string' || typeof handler !== 'function') {
-      return () => {};
-    }
+    if (typeof eventName !== 'string' || typeof handler !== 'function') return () => {};
     let set = this._listeners.get(eventName);
-    if (!set) {
-      set = new Set();
-      this._listeners.set(eventName, set);
-    }
+    if (!set) this._listeners.set(eventName, (set = new Set()));
     set.add(handler);
     return () => this.off(eventName, handler);
   }
 
-  /**
-   * Removes a previously registered event listener.
-   * @param {string} eventName
-   * @param {(params: any) => void} handler
-   */
   off(eventName, handler) {
     const set = this._listeners.get(eventName);
-    if (set) {
-      set.delete(handler);
-      if (set.size === 0) {
-        this._listeners.delete(eventName);
-      }
-    }
+    if (!set) return;
+    set.delete(handler);
+    if (set.size === 0) this._listeners.delete(eventName);
   }
 
-  /**
-   * Sends a strict-allowlisted CDP command and awaits its response.
-   * @param {string} method
-   * @param {Record<string, unknown>} [params]
-   * @param {{ timeoutMs?: number, allowBrowserClose?: boolean }} [options]
-   * @returns {Promise<any>}
-   */
   send(method, params = {}, options = {}) {
-    assertAllowedCdpMethod(method, {
-      allowBrowserClose: this.allowBrowserClose || Boolean(options.allowBrowserClose)
-    });
-
-    if (this._closed) {
-      return Promise.reject(new Error(`Cannot send "${method}" on a closed CDP session`));
-    }
+    assertAllowedCdpMethod(method, { allowBrowserClose: this.allowBrowserClose || Boolean(options.allowBrowserClose) });
+    if (this._closed) return Promise.reject(new Error(`Cannot send "${method}" on a closed CDP session`));
 
     const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 6000;
     const id = this._allocateId();
-    const registerHost = this;
-
-    const frame = this.sessionId
-      ? { id, method, params, sessionId: this.sessionId }
-      : { id, method, params };
+    const frame = this.sessionId ? { id, method, params, sessionId: this.sessionId } : { id, method, params };
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        registerHost._pending.delete(id);
+        this._pending.delete(id);
         reject(new Error(`CDP command "${method}" timed out after ${timeoutMs}ms`));
       }, timeoutMs);
-
-      registerHost._pending.set(id, { method, resolve, reject, timer });
-
+      this._pending.set(id, { method, resolve, reject, timer });
       try {
         this._ws.send(JSON.stringify(frame));
       } catch (err) {
         clearTimeout(timer);
-        registerHost._pending.delete(id);
+        this._pending.delete(id);
         reject(err);
       }
     });
   }
 
-  /**
-   * Evaluates a JavaScript expression in the page target via Runtime.evaluate.
-   * @param {string} expression
-   * @param {{ returnByValue?: boolean, awaitPromise?: boolean, userGesture?: boolean, raw?: boolean, timeoutMs?: number }} [options]
-   * @returns {Promise<any>}
-   */
   async evaluate(expression, options = {}) {
     const response = await this.send(
       'Runtime.evaluate',
@@ -562,28 +307,14 @@ export class CdpSession {
       },
       { timeoutMs: options.timeoutMs }
     );
-
     if (response?.exceptionDetails) {
-      const detail =
-        response.exceptionDetails.exception?.description ||
-        response.exceptionDetails.text ||
-        'Runtime.evaluate exception';
-      const err = new Error(detail);
+      const err = new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text || 'Runtime.evaluate exception');
       err.exceptionDetails = response.exceptionDetails;
       throw err;
     }
-
-    if (options.raw) {
-      return response;
-    }
-    return response?.result?.value;
+    return options.raw ? response : response?.result?.value;
   }
 
-  /**
-   * Creates a flattened child CdpSession attached to a targetId on a browser-level WebSocket.
-   * @param {string} targetId
-   * @returns {Promise<CdpSession>}
-   */
   async attachToTarget(targetId) {
     const res = await this.send('Target.attachToTarget', { targetId, flatten: true });
     const sessionId = res?.sessionId;
@@ -601,135 +332,84 @@ export class CdpSession {
     return child;
   }
 
-  /**
-   * Closes the session cleanly. If this is a child flattened session, detaches from target
-   * (and closes the parent browser socket if closeParentOnClose is set).
-   */
   async close() {
     if (this._closed) return;
-
     if (!this._ownsSocket && this._parentSession) {
       const parent = this._parentSession;
       const sid = this.sessionId;
       this._handleSocketClosed('CDP target session closed');
-      if (sid && parent._childSessions) {
-        parent._childSessions.delete(sid);
-      }
-      if (!parent._closed && sid) {
-        await parent.send('Target.detachFromTarget', { sessionId: sid }).catch(() => {});
-      }
-      if (this._closeParentWithChild) {
-        await parent.close();
-      }
+      if (sid) parent._childSessions?.delete(sid);
+      if (!parent._closed && sid) await parent.send('Target.detachFromTarget', { sessionId: sid }).catch(() => {});
+      if (this._closeParentWithChild) await parent.close();
       return;
     }
-
     this._handleSocketClosed('CDP session closed by client');
     try {
       this._ws.removeEventListener('message', this._onMessage);
       this._ws.removeEventListener('close', this._onClose);
       this._ws.close();
-    } catch {
-      // Ignore WebSocket shutdown errors.
-    }
+    } catch {}
   }
 }
 
-/**
- * Lists eligible Antigravity renderer page targets using loopback /json/list,
- * falling back to browser-level WebSocket Target.getTargets when DevToolsActivePort wsPath is active.
- * @param {{ port?: number | string, portFile?: string, endpoint?: { port: number, wsPath?: string | null, browserWsUrl?: string | null }, timeoutMs?: number }} [options]
- * @returns {Promise<{ endpoint: { host: string, port: number, wsPath: string | null, browserWsUrl: string | null, source: string }, targets: Array<{ id: string, targetId: string, type: string, title: string, url: string, webSocketDebuggerUrl: string | null, browserWsUrl: string | null }> }>}
- */
+function toTargetDescriptor(item, webSocketDebuggerUrl, browserWsUrl) {
+  const id = String(item.id || item.targetId || '');
+  return {
+    id,
+    targetId: id,
+    type: String(item.type || 'page'),
+    title: String(item.title || ''),
+    url: String(item.url || ''),
+    webSocketDebuggerUrl,
+    browserWsUrl: browserWsUrl || null
+  };
+}
+
 export async function listPageTargets(options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 2500;
   const endpoint = options.endpoint || (await discoverCdpEndpoint(options));
-  if (!endpoint) {
-    return { endpoint: null, targets: [] };
-  }
+  if (!endpoint) return { endpoint: null, targets: [] };
 
-  // Tier 1: Standard HTTP /json/list endpoint on 127.0.0.1
+  // Tier 1: loopback HTTP /json/list
   try {
     const rawList = await fetchLoopbackJson(endpoint.port, '/json/list', timeoutMs);
     if (Array.isArray(rawList)) {
-      const targets = rawList
-        .filter((item) => isEligiblePageTarget(item))
-        .map((item) => {
-          const id = String(item.id || item.targetId || '');
-          let wsUrl = null;
-          if (typeof item.webSocketDebuggerUrl === 'string' && item.webSocketDebuggerUrl) {
-            try {
-              wsUrl = normalizeLoopbackUrl(item.webSocketDebuggerUrl, 'ws');
-            } catch {
-              wsUrl = null;
-            }
-          } else if (id) {
-            wsUrl = `ws://127.0.0.1:${endpoint.port}/devtools/page/${id}`;
-          }
-          return {
-            id,
-            targetId: id,
-            type: String(item.type || 'page'),
-            title: String(item.title || ''),
-            url: String(item.url || ''),
-            webSocketDebuggerUrl: wsUrl,
-            browserWsUrl: endpoint.browserWsUrl || null
-          };
-        });
+      const targets = rawList.filter(isEligiblePageTarget).map((item) => {
+        const id = String(item.id || item.targetId || '');
+        let wsUrl = id ? `ws://127.0.0.1:${endpoint.port}/devtools/page/${id}` : null;
+        if (typeof item.webSocketDebuggerUrl === 'string' && item.webSocketDebuggerUrl) {
+          try { wsUrl = normalizeLoopbackUrl(item.webSocketDebuggerUrl, 'ws'); } catch { wsUrl = null; }
+        }
+        return toTargetDescriptor(item, wsUrl, endpoint.browserWsUrl);
+      });
       return { endpoint, targets };
     }
-  } catch {
-    // Fall back to browser-level WebSocket from DevToolsActivePort when HTTP /json/list is disabled.
-  }
+  } catch {}
 
-  // Tier 2: Browser-level WebSocket Target.getTargets
+  // Tier 2: browser-level WebSocket Target.getTargets
   if (endpoint.browserWsUrl) {
     let browserSession = null;
     try {
       browserSession = await CdpSession.connect(endpoint.browserWsUrl, { timeoutMs });
       const res = await browserSession.send('Target.getTargets', {}, { timeoutMs });
-      const targetInfos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
-      const targets = targetInfos
-        .filter((info) => isEligiblePageTarget(info))
-        .map((info) => {
-          const id = String(info.targetId || '');
-          return {
-            id,
-            targetId: id,
-            type: String(info.type || 'page'),
-            title: String(info.title || ''),
-            url: String(info.url || ''),
-            webSocketDebuggerUrl: null,
-            browserWsUrl: endpoint.browserWsUrl
-          };
-        });
-      return { endpoint, targets };
+      const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
+      return {
+        endpoint,
+        targets: infos.filter(isEligiblePageTarget).map((info) => toTargetDescriptor(info, null, endpoint.browserWsUrl))
+      };
     } finally {
-      if (browserSession) {
-        await browserSession.close();
-      }
+      await browserSession?.close();
     }
   }
 
   return { endpoint, targets: [] };
 }
 
-/**
- * Opens a CdpSession to a discovered page target, using direct target WebSocket when available
- * or flattened Target.attachToTarget over the browser WebSocket otherwise.
- * @param {{ id?: string, targetId?: string, webSocketDebuggerUrl?: string | null, browserWsUrl?: string | null }} target
- * @param {{ timeoutMs?: number }} [options]
- * @returns {Promise<CdpSession>}
- */
 export async function connectToPageTarget(target, options = {}) {
-  if (!target || typeof target !== 'object') {
-    throw new Error('Invalid CDP page target descriptor');
-  }
-
+  if (!target || typeof target !== 'object') throw new Error('Invalid CDP page target descriptor');
   if (typeof target.webSocketDebuggerUrl === 'string' && target.webSocketDebuggerUrl) {
     return CdpSession.connect(target.webSocketDebuggerUrl, options);
   }
-
   const targetId = target.targetId || target.id;
   if (typeof target.browserWsUrl === 'string' && target.browserWsUrl && targetId) {
     const browserSession = await CdpSession.connect(target.browserWsUrl, options);
@@ -742,6 +422,5 @@ export async function connectToPageTarget(target, options = {}) {
       throw err;
     }
   }
-
   throw new Error(`No loopback WebSocket path available for target "${String(targetId || '')}"`);
 }

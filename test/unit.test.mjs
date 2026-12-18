@@ -3560,3 +3560,51 @@ test('pdf safety & app alignment: target filtering, PDF viewer isolation, update
   assert.ok(DESTROY_EXPRESSION.includes('data-ag-pdf-active'), 'DESTROY_EXPRESSION must clear data-ag-pdf-active');
   assert.ok(DESTROY_EXPRESSION.includes('data-ag-window-blurred'), 'DESTROY_EXPRESSION must clear data-ag-window-blurred');
 });
+
+test('daylight typography & composer contrast: home greeting, composer header tray, document chips, and unboxed scrim survive compactCss', async () => {
+  const enhancerCss = await fs.readFile(path.join(ROOT_DIR, 'src/styles/enhancer.css'), 'utf8');
+  const compacted = compactCss(enhancerCss);
+
+  assert.ok(
+    compacted.includes('[data-ag-atelier="1"][data-ag-scene="dragon"] :is(.home-greeting-title,[data-testid="home-greeting"] :is(h1,h2,p)):not(.home-greeting-frosted){color:#F7FCFA !important'),
+    'Jade Dragon home greeting must render crisp luminous porcelain-white ink over dark mountain peaks when not natively frosted'
+  );
+  assert.ok(
+    compacted.includes('[data-ag-atelier="1"][data-ag-scene="dragon"] .home-greeting-mark{color:#F4FBF8'),
+    'Jade Dragon home watermark mark must use luminous mist tint over dark peaks'
+  );
+  assert.ok(
+    compacted.includes('[data-ag-atelier="1"][data-ag-scene="beach"] :is(.home-greeting-title,[data-testid="home-greeting"] :is(h1,h2,p)):not(.home-greeting-frosted){color:var(--at-text) !important'),
+    'Beach home greeting must keep dark ocean ink with sunlit halo legibility'
+  );
+  assert.ok(
+    compacted.includes('[data-ag-atelier="1"] .surface-composer{position:relative;background:var(--at-glass-sheen),var(--at-glass-tint-chrome) !important'),
+    'Composer outer frame must use frosted chrome glass so workspace/quote header bars stay readable on daylight scenes'
+  );
+  assert.equal(
+    compacted.includes('.surface-composer:focus-within{background:color-mix'),
+    false,
+    'Focused composer outer frame must not flood its interior background with dark accent color behind workspace header text'
+  );
+  assert.ok(
+    compacted.includes('box-shadow:0 0 0 1px color-mix(in oklab,var(--at-accent) 62%,var(--at-border-strong))'),
+    'Focused composer highlight must use an outer oklab-mixed accent rim instead of darkening the composer header bar'
+  );
+  assert.ok(
+    compacted.includes('[data-testid="user-message-document-chip"]'),
+    'Attached user document chips must receive frosted message-box toolbar styling for daylight legibility'
+  );
+  assert.ok(
+    compacted.includes('[data-ag-atelier="1"][data-ag-message-boxes="0"]:is([data-ag-scene="beach"],[data-ag-scene="dragon"]){--at-scrim-a:0.78}'),
+    'Daylight scenes with message boxes disabled must restore a soft central reading scrim for unboxed prose'
+  );
+  assert.ok(
+    compacted.includes(':is(.home-greeting-title,[data-testid="home-greeting"] :is(h1,h2,p)){color:CanvasText !important;text-shadow:none !important}'),
+    'Forced Colors Mode must override custom greeting colors and remove text-shadow'
+  );
+
+  const bundle = buildInjectBundle({ rootDir: ROOT_DIR, config: { asciiScene: 'dragon', messageBoxes: true } });
+  assert.doesNotThrow(() => new vm.Script(bundle, { filename: 'atelier-bundle-daylight-contrast.js' }));
+  assert.ok(bundle.includes('home-greeting-title'), 'Compiled inject bundle must include home greeting contrast rules');
+  assert.ok(bundle.includes('user-message-document-chip'), 'Compiled inject bundle must include frosted document chip rules');
+});

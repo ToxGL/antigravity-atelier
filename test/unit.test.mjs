@@ -66,8 +66,8 @@ import {
   NOOP_SOUND_ENGINE,
   createSoundEngine,
 } from '../src/effects/sound-engine.mjs';
-import { parseInjectorArgs } from '../src/runtime/injector.mjs';
-import { getCandidateDevToolsPortFiles, isEligiblePageTarget } from '../src/runtime/cdp-client.mjs';
+import { parseInjectorArgs, startWatchDaemon } from '../src/runtime/injector.mjs';
+import { CdpSession, getCandidateDevToolsPortFiles, isEligiblePageTarget } from '../src/runtime/cdp-client.mjs';
 import {
   ATELIER_VERSION,
   ATELIER_STYLE_ID,
@@ -100,6 +100,7 @@ import {
   addDebugFlagToLnkBuffer,
   stripDebugFlagFromLnkBuffer,
   patchShortcutsWithDebugFlag,
+  reloadWatcherDaemon,
   revertShortcutsDebugFlag,
   installStartupAutoStart,
   getStartupAutoStartStatus,
@@ -3607,4 +3608,91 @@ test('daylight typography & composer contrast: home greeting, composer header tr
   assert.doesNotThrow(() => new vm.Script(bundle, { filename: 'atelier-bundle-daylight-contrast.js' }));
   assert.ok(bundle.includes('home-greeting-title'), 'Compiled inject bundle must include home greeting contrast rules');
   assert.ok(bundle.includes('user-message-document-chip'), 'Compiled inject bundle must include frosted document chip rules');
+});
+
+test('update resilience & live reload: CdpSession error cleanup, authenticated /reload, and installAtelier daemon preservation', async () => {
+  // 1. CdpSession must cleanly handle post-open WebSocket 'error' events and tear down child sessions
+  const listeners = new Map();
+  let wsClosed = false;
+  const mockWs = {
+    addEventListener(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, new Set());
+      listeners.get(ev).add(fn);
+    },
+    removeEventListener(ev, fn) {
+      listeners.get(ev)?.delete(fn);
+    },
+    send() {},
+    close() { wsClosed = true; }
+  };
+  const session = new CdpSession(mockWs);
+  assert.ok(listeners.get('error')?.size > 0, 'CdpSession must attach a post-open WebSocket error listener');
+  const child = new CdpSession(mockWs, { ownsSocket: false, parentSession: session, sessionId: 'child-1' });
+  session._childSessions.set('child-1', child);
+  let closeReason = null;
+  session.on('close', (p) => { closeReason = p?.reason; });
+  for (const fn of [...listeners.get('error')]) fn(new Event('error'));
+  assert.equal(session._closed, true, 'WebSocket error must mark parent CdpSession closed');
+  assert.equal(child._closed, true, 'WebSocket error must close attached child sessions');
+  assert.equal(closeReason, 'CDP WebSocket error');
+  await session.close();
+  assert.equal(wsClosed, false, 'Already-closed CdpSession.close() should be a safe no-op');
+
+  // 2. startWatchDaemon authenticated POST /reload + reloadWatcherDaemon + installAtelier PID preservation
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'atelier-update-resilience-'));
+  const lockFilePath = path.join(tmpDir, 'watch.lock.json');
+  const configPath = path.join(tmpDir, 'config.json');
+  const pluginDir = path.join(tmpDir, 'antigravity-atelier');
+  let daemon = null;
+  try {
+    daemon = await startWatchDaemon({
+      rootDir: ROOT_DIR,
+      homeDir: tmpDir,
+      configPath,
+      lockFilePath,
+      pluginDir,
+      pollIntervalMs: 5000
+    });
+
+    const unauthRes = await fetch(`http://127.0.0.1:${daemon.controlPort}/reload`, { method: 'POST' });
+    assert.equal(unauthRes.status, 403, 'Unauthenticated POST /reload must be rejected with 403');
+
+    const badTokRes = await fetch(`http://127.0.0.1:${daemon.controlPort}/reload`, {
+      method: 'POST',
+      headers: { 'x-atelier-token': 'wrong-token' }
+    });
+    assert.equal(badTokRes.status, 403, 'Wrong-token POST /reload must be rejected with 403');
+
+    const reloadRes = await reloadWatcherDaemon({ homeDir: tmpDir, lockFilePath });
+    assert.equal(reloadRes.ok, true);
+    assert.equal(reloadRes.reloaded, true);
+    assert.equal(reloadRes.pid, daemon.pid);
+
+    // installAtelier({ startWatcher: true }) must hot-reload the running watcher without replacing its PID
+    const installRes = await installAtelier({
+      rootDir: ROOT_DIR,
+      homeDir: tmpDir,
+      pluginDir,
+      configPath,
+      lockFilePath,
+      patchShortcuts: false,
+      enableStartup: false,
+      injectIfLive: false,
+      startWatcher: true
+    });
+    assert.equal(installRes.ok, true);
+    assert.equal(installRes.watcherStart.reloaded, true, 'installAtelier should live-reload an already-running watcher');
+    assert.equal(installRes.watcherStart.restarted, false, 'installAtelier must not kill an already-running watcher unless restartIfRunning is true');
+    assert.equal(installRes.watcherStart.pid, daemon.pid);
+  } finally {
+    await daemon?.stop({ revertUi: false }).catch(() => {});
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. Static checks for Page.loadEventFired recovery, port-change eviction, and daemon uncaught guards
+  const injectorSrc = await fs.readFile(path.join(ROOT_DIR, 'src/runtime/injector.mjs'), 'utf8');
+  assert.ok(injectorSrc.includes("session.on('Page.loadEventFired'"), 'Watcher must recover Atelier after in-place page reloads');
+  assert.ok(injectorSrc.includes('entry.port && endpointPort && entry.port !== endpointPort'), 'Watcher must evict stale sessions across CDP port switches');
+  assert.ok(injectorSrc.includes("process.on('unhandledRejection'"), 'Watcher CLI must guard unhandledRejection during Antigravity restarts');
+  assert.ok(injectorSrc.includes("process.on('uncaughtException'"), 'Watcher CLI must guard uncaughtException during Antigravity restarts');
 });

@@ -206,13 +206,16 @@ export class CdpSession {
       const child = typeof payload?.sessionId === 'string' ? this._childSessions.get(payload.sessionId) : null;
       (child || this)._handleIncomingPayload(payload);
     };
-    this._onClose = () => {
-      this._handleSocketClosed('CDP WebSocket closed');
-      for (const child of this._childSessions.values()) child._handleSocketClosed('Parent CDP WebSocket closed');
+    const closeAll = (reason, childReason) => {
+      this._handleSocketClosed(reason);
+      for (const child of this._childSessions.values()) child._handleSocketClosed(childReason);
       this._childSessions.clear();
     };
+    this._onClose = () => closeAll('CDP WebSocket closed', 'Parent CDP WebSocket closed');
+    this._onError = () => closeAll('CDP WebSocket error', 'Parent CDP WebSocket error');
     this._ws.addEventListener('message', this._onMessage);
     this._ws.addEventListener('close', this._onClose);
+    this._ws.addEventListener('error', this._onError);
   }
 
   _allocateId() {
@@ -347,6 +350,7 @@ export class CdpSession {
     try {
       this._ws.removeEventListener('message', this._onMessage);
       this._ws.removeEventListener('close', this._onClose);
+      this._ws.removeEventListener('error', this._onError);
       this._ws.close();
     } catch {}
   }

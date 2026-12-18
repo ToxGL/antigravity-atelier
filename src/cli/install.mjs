@@ -35,6 +35,7 @@ import {
   parseCliFlags,
   parseLnkBuffer,
   patchShortcutsWithDebugFlag,
+  reloadWatcherDaemon,
   REMOTE_DEBUG_FLAG,
   removeMacLauncherApp,
   removeStartupAutoStart,
@@ -418,15 +419,28 @@ export async function installAtelier(options = {}) {
     ? { attempted: true, ...(await injectOnce({ rootDir: activeRoot, config: activeConfig, port: options.port, portFile: options.portFile, timeoutMs: 2000 })) }
     : { attempted: false, ok: false, injectedCount: 0 };
 
-  const watcherStart = !dryRun && options.startWatcher
-    ? {
-        attempted: true,
+  let watcherStart = { attempted: false, started: false, alreadyRunning: false, reloaded: false, restarted: false, pid: null };
+  if (!dryRun) {
+    const forceRestart = options.restartIfRunning === true;
+    const reloadResult = !forceRestart
+      ? await reloadWatcherDaemon({ homeDir, lockFilePath: options.lockFilePath }).catch(() => ({ ok: false, reloaded: false, pid: null }))
+      : { ok: false, reloaded: false, pid: null };
+
+    if (reloadResult.reloaded) {
+      watcherStart = {
+        attempted: true, ok: true, mode: 'background', started: false, alreadyRunning: true,
+        reloaded: true, restarted: false, pid: reloadResult.pid
+      };
+    } else if (options.startWatcher) {
+      watcherStart = {
+        attempted: true, reloaded: false,
         ...(await startAtelierWatcher({
           rootDir: activeRoot, homeDir, lockFilePath: options.lockFilePath, watchLogPath: options.watchLogPath,
           configPath, port: options.port, mode: 'background', restartIfRunning: options.restartIfRunning !== false
         }))
-      }
-    : { attempted: false, started: false, alreadyRunning: false, pid: null };
+      };
+    }
+  }
 
   return {
     ok: true, dryRun, platform, version: ATELIER_VERSION, pluginDir, launcherPath, setupLauncherPath,
@@ -474,7 +488,8 @@ function printHumanInstall(rep) {
   }
   if (rep.watcherStart?.attempted) {
     const w = rep.watcherStart;
-    lines.push(`  Watcher:      ${w.restarted ? 'restarted in background' : w.alreadyRunning ? 'already running' : 'started in background'} (PID ${w.pid})`);
+    const label = w.reloaded ? 'reloaded live in background' : w.restarted ? 'restarted in background' : w.alreadyRunning ? 'already running' : 'started in background';
+    lines.push(`  Watcher:      ${label} (PID ${w.pid})`);
   }
   if (rep.liveInjection.attempted && rep.liveInjection.ok) {
     lines.push(`  Live CDP:     active in ${rep.liveInjection.injectedCount} open window(s) (127.0.0.1:${rep.liveInjection.port})`);

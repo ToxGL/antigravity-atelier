@@ -783,9 +783,10 @@ export const revertShortcutsDebugFlag = (options = {}) => processShortcuts(optio
 /* Watcher Shutdown, Live CDP Revert & Full Uninstall                         */
 /* -------------------------------------------------------------------------- */
 
-function requestWatcherLoopbackShutdown(controlPort, token, timeoutMs = 1500) {
+function requestWatcherLoopbackControl(controlPort, token, pathname, timeoutMs = 1500) {
   if (!Number.isInteger(controlPort) || controlPort < 1 || controlPort > 65535) return Promise.resolve(false);
-  const url = normalizeLoopbackUrl(`http://127.0.0.1:${controlPort}/shutdown`, 'http');
+  const cleanPath = String(pathname || '').replace(/^\/+/, '');
+  const url = normalizeLoopbackUrl(`http://127.0.0.1:${controlPort}/${cleanPath}`, 'http');
   return new Promise((resolve) => {
     const req = http.request(
       url,
@@ -796,6 +797,27 @@ function requestWatcherLoopbackShutdown(controlPort, token, timeoutMs = 1500) {
     req.on('error', () => resolve(false));
     req.end();
   });
+}
+
+export async function reloadWatcherDaemon(options = {}) {
+  const lockPath = options.lockFilePath || getDefaultLockFilePath(options);
+  let rawText;
+  try {
+    rawText = await fs.readFile(lockPath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { ok: false, foundLock: false, reloaded: false, pid: null };
+    throw err;
+  }
+
+  let lockData = null;
+  try { lockData = JSON.parse(rawText); } catch {}
+  const pid = Number.isInteger(lockData?.pid) ? lockData.pid : null;
+  if (!pid || !isPidAlive(pid)) return { ok: false, foundLock: true, reloaded: false, pid: null };
+
+  const reloaded = Number.isInteger(lockData?.controlPort) && typeof lockData?.token === 'string'
+    ? await requestWatcherLoopbackControl(lockData.controlPort, lockData.token, '/reload', options.timeoutMs ?? 2000)
+    : false;
+  return { ok: reloaded, foundLock: true, reloaded, pid };
 }
 
 export async function stopWatcherDaemon(options = {}) {
@@ -817,7 +839,7 @@ export async function stopWatcherDaemon(options = {}) {
   let stopped = false;
   if (pid && pid !== process.pid) {
     if (Number.isInteger(lockData?.controlPort) && typeof lockData?.token === 'string') {
-      stopped = await requestWatcherLoopbackShutdown(lockData.controlPort, lockData.token, options.timeoutMs ?? 1500);
+      stopped = await requestWatcherLoopbackControl(lockData.controlPort, lockData.token, '/shutdown', options.timeoutMs ?? 1500);
     }
     if (!stopped && lockData?.app === 'antigravity-atelier-watch' && isPidAlive(pid)) {
       try { process.kill(pid, 'SIGTERM'); stopped = true; } catch { stopped = false; }

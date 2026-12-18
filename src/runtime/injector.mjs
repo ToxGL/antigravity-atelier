@@ -144,6 +144,7 @@ export async function startWatchDaemon(options = {}) {
   let lastKnownConfigJson = JSON.stringify(currentConfig);
 
   const managedTargets = new Map();
+  const attachErrorCache = new Map();
   let configFlushTimer = null;
   let pendingConfigPatch = null;
   let pendingExcludeTargetId = null;
@@ -151,6 +152,7 @@ export async function startWatchDaemon(options = {}) {
   let pollTimer = null;
   let hadAttachedWindows = false;
   let healedSinceDetach = false;
+  let lastEndpointPort = null;
 
   const clearTimers = () => {
     if (configFlushTimer) { clearTimeout(configFlushTimer); configFlushTimer = null; }
@@ -205,11 +207,38 @@ export async function startWatchDaemon(options = {}) {
     res.end(JSON.stringify(body));
   };
 
+  async function reloadBundleAndReinject() {
+    if (stopping) return { reloaded: false, attached: 0 };
+    bundleTemplate = null;
+    currentConfig = await loadConfig(configPath);
+    lastKnownConfigJson = JSON.stringify(currentConfig);
+    currentBundle = renderDaemonBundle(currentConfig);
+    let reinjected = 0;
+    for (const entry of managedTargets.values()) {
+      try {
+        await refreshDocumentScriptOnEntry(entry);
+        await entry.session.evaluate(currentBundle);
+        reinjected += 1;
+      } catch {}
+    }
+    log(`Hot-reloaded Atelier bundle from disk (re-injected ${reinjected}/${managedTargets.size} window(s)).`);
+    return { reloaded: true, attached: managedTargets.size, reinjected };
+  }
+
   const controlServer = http.createServer(async (req, res) => {
     if (req.method !== 'POST' || !safeTokenEquals(String(req.headers['x-atelier-token'] || ''), secretToken)) {
       return sendJson(res, 403, { ok: false });
     }
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    if (reqUrl.pathname === '/reload') {
+      try {
+        const result = await reloadBundleAndReinject();
+        sendJson(res, 200, { ok: true, pid: process.pid, ...result });
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
     if (reqUrl.pathname === '/shutdown') {
       sendJson(res, 200, { ok: true });
       await stop({ revertUi: reqUrl.searchParams.get('revert') === '1' });
@@ -302,10 +331,10 @@ export async function startWatchDaemon(options = {}) {
     }
   }
 
-  async function attachTarget(target) {
+  async function attachTarget(target, endpointPort = null) {
     if (stopping || managedTargets.has(target.id)) return;
     const session = await connectToPageTarget(target, { timeoutMs: 4000 });
-    const entry = { target, session, mainFrameId: null, contexts: new Map(), docScriptId: null };
+    const entry = { target, port: endpointPort, session, mainFrameId: null, contexts: new Map(), docScriptId: null, reinjecting: false };
     managedTargets.set(target.id, entry);
 
     session.on('close', () => managedTargets.delete(target.id));
@@ -327,6 +356,18 @@ export async function startWatchDaemon(options = {}) {
         }
       }
     });
+    session.on('Page.loadEventFired', () => {
+      if (stopping || entry.reinjecting || entry.session._closed) return;
+      entry.reinjecting = true;
+      (async () => {
+        const mounted = await entry.session.evaluate('Boolean(window.__agAtelier)', { timeoutMs: 2500 }).catch(() => true);
+        if (!mounted && !stopping && !entry.session._closed) {
+          await refreshDocumentScriptOnEntry(entry);
+          await entry.session.evaluate(currentBundle);
+          log(`Re-attached Atelier runtime after page reload on "${target.title || target.id}"`);
+        }
+      })().catch(() => {}).finally(() => { entry.reinjecting = false; });
+    });
     session.on('Runtime.bindingCalled', (p) => handleControlBindingMessage(entry, p).catch(() => {}));
 
     try {
@@ -342,6 +383,7 @@ export async function startWatchDaemon(options = {}) {
       await session.send('Runtime.addBinding', { name: ATELIER_BINDING_NAME });
       await refreshDocumentScriptOnEntry(entry);
       await session.evaluate(currentBundle);
+      attachErrorCache.delete(target.id);
       log(`Attached Atelier runtime to target "${target.title || target.id}"`);
     } catch (err) {
       managedTargets.delete(target.id);
@@ -356,14 +398,18 @@ export async function startWatchDaemon(options = {}) {
     }
   }
 
-  async function maybeHealShortcutsAfterDetach() {
-    if (stopping || healedSinceDetach || managedTargets.size > 0 || !hadAttachedWindows) return;
-    healedSinceDetach = true;
-    if (!(await shouldSelfHealShortcuts(rootDir))) return;
+  async function healShortcutsOnce() {
+    if (stopping || !(await shouldSelfHealShortcuts(rootDir))) return;
     try {
       const res = await patchShortcutsWithDebugFlag({ homeDir: options.homeDir, backupDir: path.join(rootDir, 'backups') });
       if (res.patchedCount > 0) log(`Restored debug flag on ${res.patchedCount} Antigravity shortcut(s) after app update.`);
     } catch {}
+  }
+
+  async function maybeHealShortcutsAfterDetach() {
+    if (stopping || healedSinceDetach || managedTargets.size > 0 || !hadAttachedWindows) return;
+    healedSinceDetach = true;
+    await healShortcutsOnce();
   }
 
   function scheduleNextPoll() {
@@ -398,18 +444,40 @@ export async function startWatchDaemon(options = {}) {
       });
 
       if (discovery.endpoint && discovery.targets.length > 0) {
+        const endpointPort = discovery.endpoint.port ?? null;
+        const portChanged = lastEndpointPort !== null && endpointPort !== null && endpointPort !== lastEndpointPort;
+        lastEndpointPort = endpointPort;
+        if (portChanged) {
+          log(`Detected Antigravity restart on CDP port 127.0.0.1:${endpointPort}; refreshing attachments.`);
+          healedSinceDetach = false;
+          await healShortcutsOnce();
+        }
         const liveIds = new Set(discovery.targets.map((t) => t.id));
         for (const [id, entry] of managedTargets.entries()) {
-          if (!liveIds.has(id)) {
+          if (!liveIds.has(id) || (entry.port && endpointPort && entry.port !== endpointPort)) {
             managedTargets.delete(id);
             await entry.session.close().catch(() => {});
           }
         }
         for (const target of discovery.targets) {
-          if (!managedTargets.has(target.id)) await attachTarget(target).catch(() => {});
+          if (!managedTargets.has(target.id)) {
+            await attachTarget(target, endpointPort).catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (attachErrorCache.get(target.id) !== msg) {
+                attachErrorCache.set(target.id, msg);
+                if (attachErrorCache.size > 32) attachErrorCache.clear();
+                log(`Deferred attach to "${target.title || target.id}": ${msg}`);
+              }
+            });
+          }
         }
         if (managedTargets.size > 0) { hadAttachedWindows = true; healedSinceDetach = false; }
       } else {
+        if (managedTargets.size > 0) {
+          const staleEntries = [...managedTargets.values()];
+          managedTargets.clear();
+          for (const entry of staleEntries) await entry.session.close().catch(() => {});
+        }
         await maybeHealShortcutsAfterDetach();
       }
     } catch {
@@ -464,6 +532,15 @@ async function runCli() {
       }
     });
     log(`Watch daemon active (PID ${daemon.pid}, attached windows: ${daemon.getAttachedCount()}). Press Ctrl+C to detach.`);
+    let lastErrorLogAt = 0;
+    const logRecoverable = (kind, err) => {
+      const now = Date.now();
+      if (now - lastErrorLogAt < 2000) return;
+      lastErrorLogAt = now;
+      log(`Watch daemon recovered from ${kind}: ${err instanceof Error ? err.message : String(err)}`);
+    };
+    process.on('unhandledRejection', (reason) => logRecoverable('unhandledRejection', reason));
+    process.on('uncaughtException', (err) => logRecoverable('uncaughtException', err));
     const onSig = () => daemon.stop({ revertUi: false }).catch(() => {}).finally(() => process.exit(0));
     process.once('SIGINT', onSig);
     process.once('SIGTERM', onSig);

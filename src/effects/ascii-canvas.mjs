@@ -20,6 +20,8 @@ export const SCENE_PALETTES = Object.freeze({
     ['#DCEAE5', '#8DB3A8', '#255249', '#16A864', '#D4A548']),
   kyoto: makePalette('kyoto', '#120E0D', '#100C0B', '#1D1715', '#28201C', '#EAA24E', '#C87932', '#F8EFE4', '#FFE0A3',
     ['#100C0B', '#EAA24E', '#E84D82', '#32D8E0', '#28201C']),
+  castle: makePalette('castle', '#0F1322', '#0D111E', '#161B2E', '#202740', '#E8B09A', '#C48472', '#F2EFFA', '#F4CC80',
+    ['#0D111E', '#7E8CE0', '#E8B09A', '#F4CC80', '#5FA886']),
   off: makePalette('off', '#0E0E10', '#121215', '#1A1A1F', '#24242A', '#E2E4EC', '#BFC3D0', '#F2F2F5', '#E2E4EC',
     ['#121215', '#1A1A1F', '#24242A', '#A8A8B2', '#E2E4EC'])
 });
@@ -28,8 +30,8 @@ export function getSceneColors(scene) {
   return SCENE_PALETTES[scene] || SCENE_PALETTES.milkyway;
 }
 
-const VALID_SCENES = new Set(['milkyway', 'underwater', 'beach', 'dragon', 'kyoto', 'off']);
-const RENDERABLE_SCENES = Object.freeze(['milkyway', 'underwater', 'beach', 'dragon', 'kyoto']);
+const VALID_SCENES = new Set(['milkyway', 'underwater', 'beach', 'dragon', 'kyoto', 'castle', 'off']);
+const RENDERABLE_SCENES = Object.freeze(['milkyway', 'underwater', 'beach', 'dragon', 'kyoto', 'castle']);
 const MONO_STACK = '"JetBrains Mono", "Cascadia Mono", "Cascadia Code", Consolas, "Courier New", monospace';
 const MAX_DPR = 1.5;
 const MAX_ATLAS_DPR = 2;
@@ -47,7 +49,7 @@ const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
 const NOOP_CONTROLLER = Object.freeze({
   setScene: noop, setOpacity: noop, setPalette: noop, setPaused: noop,
-  setStaticHold: noop, setReducedMotion: noop, prewarm: noop, refresh: noop, destroy: noop,
+  setStaticHold: noop, setReducedMotion: noop, prewarm: noop, prewarmScene: noop, refresh: noop, destroy: noop,
   getDebugInfo: () => ({
     renderer: 'none', scene: 'off', paused: false, staticHold: false, reducedMotion: false,
     width: 0, height: 0, cols: 0, rows: 0, parallelCompile: false, targetFps: 0,
@@ -2089,6 +2091,589 @@ void main() {
 `;
 
 /* ==========================================================================
+   SCENE 6: 3D ENCHANTED TWILIGHT FAIRYTALE CASTLE & MIRROR LAKE (castle)
+   ========================================================================== */
+
+const FRAG_CASTLE = GLSL_COMMON + `
+// Analytical 3D layered castle & twilight valley (ultra-fast D3D11 FXC & GPU driver PSO compile)
+vec3 gMoonDir, gMoonRight, gMoonUp;
+vec2 gCloudDrift;
+float gCandleA, gCandleB, gCandleC, gBreeze;
+
+float sq(float x) { return x * x; }
+float n2Fast(vec2 p) { return vnoise2(p) * 0.66 + vnoise2(p * 2.07 + vec2(7.3, 4.1)) * 0.34; }
+
+void initCastleInvariants(float t) {
+  gMoonDir = normalize(vec3(-0.38, 0.335, 1.37));
+  gMoonRight = normalize(cross(vec3(0.0, 1.0, 0.0), gMoonDir));
+  gMoonUp = cross(gMoonDir, gMoonRight);
+  gCloudDrift = vec2(t * 0.012, -t * 0.0025);
+  gCandleA = 0.91 + 0.09 * sin(t * 3.7 + 0.5) * sin(t * 2.1 + 1.3);
+  gCandleB = 0.91 + 0.09 * sin(t * 4.2 + 2.4) * cos(t * 2.5 + 0.8);
+  gCandleC = 0.93 + 0.07 * sin(t * 3.0 + 4.1);
+  gBreeze = sin(t * 0.72) * 0.013 + sin(t * 1.35) * 0.004;
+}
+
+const vec4 CASTLE_BOX_C[4] = vec4[4](
+  vec4(2.86, 2.58, 5.14, 1.0), vec4(2.26, 2.68, 4.69, 1.0),
+  vec4(4.36, 2.94, 5.03, 1.0), vec4(1.64, 3.08, 5.39, 0.0)
+);
+const vec2 CASTLE_BOX_S[4] = vec2[4](
+  vec2(1.54, 0.62), vec2(0.60, 0.66), vec2(0.45, 0.66), vec2(0.48, 0.30)
+);
+const vec3 TURRET_BASE[10] = vec3[10](
+  vec3(1.68, 3.90, 5.22), vec3(2.84, 3.90, 5.22), vec3(1.16, 1.98, 5.50), vec3(3.16, 1.96, 4.88), vec3(3.20, 2.84, 6.14),
+  vec3(2.76, 5.62, 6.00), vec3(3.64, 5.62, 6.00), vec3(4.14, 4.46, 6.62), vec3(4.94, 2.66, 6.26), vec3(7.06, 0.32, 5.55)
+);
+const vec4 TURRET_SIZE[10] = vec4[10](
+  vec4(0.15, 0.88, 0.70, 0.16), vec4(0.14, 0.86, 0.68, 0.15), vec4(0.36, 1.96, 1.46, 0.30), vec4(0.37, 1.72, 0.00, 0.00), vec4(0.50, 3.04, 1.88, 0.36),
+  vec4(0.15, 0.44, 0.68, 0.14), vec4(0.15, 0.44, 0.68, 0.14), vec4(0.21, 1.48, 1.12, 0.22), vec4(0.28, 1.62, 1.24, 0.24), vec4(0.36, 2.98, 0.00, 0.00)
+);
+// xy = center (x<0 encodes row/mirror mode), zw = halfSz
+const vec4 WIN_GEOM[12] = vec4[12](
+  vec4(2.28, 4.26, 0.26, 0.42), vec4(-1.0, 3.50, 0.078, 0.17), vec4(-2.0, 2.62, 0.10, 0.28),
+  vec4(1.16, 3.56, 0.085, 0.18), vec4(1.16, 2.78, 0.075, 0.16), vec4(-4.0, 5.62, 0.080, 0.17),
+  vec4(3.20, 4.82, 0.10, 0.26), vec4(-3.0, 3.78, 0.082, 0.19), vec4(4.36, 2.80, 0.22, 0.34),
+  vec4(4.96, 3.72, 0.08, 0.18), vec4(3.16, 3.02, 0.065, 0.15), vec4(7.04, 2.66, 0.07, 0.16)
+);
+// x=tracery, y=zMax, z=flickScale, w=candleIdx (0=A, 1=B, 2=C)
+const vec4 WIN_META[12] = vec4[12](
+  vec4(1.0, 9.00, 1.00, 0.0), vec4(0.0, 5.45, 1.00, 1.0), vec4(1.0, 5.25, 1.00, 0.0),
+  vec4(0.0, 9.00, 1.00, 2.0), vec4(0.0, 9.00, 1.00, 1.0), vec4(0.0, 9.00, 1.00, 1.0),
+  vec4(1.0, 9.00, 1.00, 0.0), vec4(0.0, 9.00, 1.00, 2.0), vec4(0.0, 9.00, 1.20, 0.0),
+  vec4(0.0, 9.00, 1.00, 1.0), vec4(0.0, 4.92, 1.00, 2.0), vec4(0.0, 9.00, 1.00, 1.0)
+);
+const vec4 FG_PINE_GEOM[4] = vec4[4](
+  vec4(-0.66, -0.45, 0.64, 0.16), vec4(-0.52, -0.38, 0.40, 0.10),
+  vec4(0.73, -0.38, 0.52, 0.10), vec4(0.81, -0.42, 0.62, 0.13)
+);
+const vec2 FG_PINE_META[4] = vec2[4](vec2(1.1, 1.0), vec2(0.8, 1.0), vec2(0.9, -1.0), vec2(1.1, -1.0));
+
+// Analytical front-surface depth-tested castle hit (cylinders, witch-hat spires, gables, viaduct, cliff & waterfall)
+// matId: 1=mossy cliff, 2=stone masonry, 3=blue-slate roof, 4=finial, 6=cascading waterfall
+void traceCastleAnalytical(vec3 ro, vec3 rd, out float hitDist, out float matId, out vec3 hitP, out vec3 hitN) {
+  hitDist = 99.0; matId = 0.0; hitP = ro; hitN = vec3(0.0, 0.0, -1.0);
+  if (rd.z < 0.05) return;
+  float invZ = 1.0 / rd.z;
+  vec3 pMid = ro + rd * ((5.60 - ro.z) * invZ);
+  if (pMid.x < -0.20 || pMid.x > 8.60 || pMid.y < -0.50 || pMid.y > 8.80) return;
+
+  int z0 = loopZero();
+
+  // 1. Rugged mossy cliff promontory (z ~ 4.4..5.6, carved clear behind 3 viaduct arches x=4.5..6.8)
+  float tCliff = (5.05 - ro.z) * invZ;
+  vec3 pc = ro + rd * tCliff;
+  float cliffTop = 2.26 + 0.14 * sin(pc.x * 2.1 + 0.4) + 0.08 * sin(pc.x * 5.3);
+  float leftMask = smoothstep(0.45, 1.05, pc.x) * smoothstep(4.52, 4.18, pc.x) * step(-0.20, pc.y) * step(pc.y, cliffTop);
+  float rightMask = smoothstep(6.72, 7.12, pc.x) * smoothstep(8.35, 7.95, pc.x) * step(-0.20, pc.y) * step(pc.y, 1.52 + 0.14 * sin(pc.x * 3.1));
+  if (leftMask > 0.35 || rightMask > 0.35) {
+    float cragN = vnoise2(vec2(pc.x * 1.9, pc.y * 1.4));
+    float bulge = (leftMask > 0.35 ? sin(clamp((pc.x - 0.55) / 3.9, 0.0, 1.0) * PI) : 0.72) * (0.85 + 0.35 * cragN);
+    hitDist = tCliff - bulge * 0.78; matId = 1.0;
+    hitP = vec3(pc.x, pc.y, 5.25 - bulge * 0.75);
+    hitN = normalize(vec3((pc.x - 2.6) * 0.16 + (cragN - 0.5) * 0.65, 0.22 + smoothstep(cliffTop - 0.48, cliffTop, pc.y) * 0.72, -0.86));
+  }
+
+  // 2. Lower curtain walls, front loggia, courtyard gatehouse & arched flying gallery
+  for (int b = z0; b < 4; b++) {
+    vec4 bc = CASTLE_BOX_C[b];
+    vec2 bs = CASTLE_BOX_S[b];
+    float tB = (bc.z - ro.z) * invZ;
+    if (tB >= hitDist) continue;
+    vec3 pb = ro + rd * tB;
+    float crenel = bc.w * smoothstep(-0.15, 0.15, sin(pb.x * 16.5)) * 0.068;
+    float dy = pb.y - bc.y;
+    bool inBox = (abs(pb.x - bc.x) <= bs.x && dy >= -bs.y && dy <= bs.y + crenel);
+    if (bc.w < 0.5 && inBox && length(vec2(pb.x - 1.64, max(pb.y - 2.90, 0.0))) < 0.25) inBox = false;
+    if (inBox) {
+      hitDist = tB; matId = 2.0; hitP = pb;
+      hitN = normalize(vec3((pb.x - bc.x) / bs.x * 0.22, step(bs.y - 0.04, dy) * 0.35, -0.96));
+    }
+  }
+
+  // 3. Grand Gothic Gable Hall & East Gothic Wing
+  for (int g = z0; g < 2; g++) {
+    vec3 hc = (g == 0) ? vec3(2.28, 3.86, 5.02) : vec3(4.16, 3.64, 5.36);
+    vec2 hSz = (g == 0) ? vec2(0.62, 0.86) : vec2(0.52, 0.70);
+    float rBaseY = (g == 0) ? 4.64 : 4.30, rH = (g == 0) ? 1.22 : 1.06, rW = (g == 0) ? 0.72 : 0.59;
+    float tG = (hc.z - ro.z) * invZ;
+    if (tG >= hitDist) continue;
+    vec3 pg = ro + rd * tG;
+    float ax = abs(pg.x - hc.x);
+    if (ax <= hSz.x && abs(pg.y - hc.y) <= hSz.y) {
+      hitDist = tG; matId = 2.0; hitP = pg;
+      hitN = normalize(vec3((pg.x - hc.x) / hSz.x * 0.24, 0.04, -0.97));
+    } else if (pg.y >= rBaseY && pg.y <= rBaseY + rH) {
+      float ty = (pg.y - rBaseY) / rH;
+      if (ax <= rW * (0.06 + 0.94 * (1.0 - ty))) {
+        bool isStoneFace = (ax <= hSz.x * (0.04 + 0.96 * max(1.0 - (pg.y - rBaseY) / (rH - 0.10), 0.0)) && pg.y <= rBaseY + rH - 0.10);
+        hitDist = tG - (isStoneFace ? 0.02 : 0.0);
+        matId = isStoneFace ? 2.0 : 3.0; hitP = pg;
+        hitN = isStoneFace ? vec3(0.0, 0.05, -0.99) : normalize(vec3(sign(pg.x - hc.x) * 0.76, 0.44, -0.48));
+      }
+    } else if (g == 0 && ax <= 0.045 && pg.y >= 5.82 && pg.y <= 6.16) {
+      hitDist = tG; matId = 4.0; hitP = pg; hitN = vec3(0.0, 0.15, -0.98);
+    }
+  }
+
+  // 4. All 10 cylindrical stone turrets, battlements, concave witch-hat spires & needle finials (icb table!)
+  for (int k = z0; k < 10; k++) {
+    vec3 tb = TURRET_BASE[k];
+    vec4 tp = TURRET_SIZE[k];
+    float r = tp.x, h = tp.y, roofH = tp.z, finH = tp.w;
+    float tCyl = (tb.z - ro.z) * invZ;
+    if (tCyl - r * 1.35 >= hitDist) continue;
+    vec3 pt = ro + rd * tCyl;
+    float dy = pt.y - tb.y, dxRaw = pt.x - tb.x, ax = abs(dxRaw);
+    float totalH = h + (roofH > 0.01 ? (roofH + finH) : 0.22);
+    if (dy < 0.0 || dy > totalH || ax > r * 1.36) continue;
+
+    float mWave = smoothstep(-0.2, 0.2, sin(dxRaw / r * 9.5)) * (roofH > 0.01 ? 0.065 : 0.115);
+    float crownTop = h + 0.04 + mWave;
+    float cylR = (dy > h - 0.22 && dy <= crownTop) ? (r * 1.18) : r;
+    if (dy <= crownTop && ax <= cylR) {
+      float nx = clamp(dxRaw / cylR, -1.0, 1.0), nz = sqrt(max(0.0, 1.0 - nx * nx));
+      float dHit = tCyl - cylR * nz;
+      if (dHit < hitDist) { hitDist = dHit; matId = 2.0; hitP = vec3(pt.x, pt.y, tb.z - cylR * nz); hitN = vec3(nx, 0.0, -nz); }
+    }
+    if (roofH > 0.01 && dy >= h - 0.04) {
+      if (dy <= h + roofH) {
+        float u = clamp(1.0 - (dy - (h - 0.04)) / roofH, 0.0, 1.0);
+        float rad = r * 1.32 * (0.065 + 0.935 * u * (0.86 + 0.14 * u));
+        if (ax <= rad) {
+          float nx = clamp(dxRaw / max(rad, 0.02), -1.0, 1.0), nz = sqrt(max(0.0, 1.0 - nx * nx));
+          float dHit = tCyl - rad * nz;
+          if (dHit < hitDist) { hitDist = dHit; matId = 3.0; hitP = vec3(pt.x, pt.y, tb.z - rad * nz); hitN = normalize(vec3(nx, 0.36, -nz)); }
+        }
+      } else if (finH > 0.01 && ax <= 0.045) {
+        float dHit = tCyl - 0.04;
+        if (dHit < hitDist) { hitDist = dHit; matId = 4.0; hitP = vec3(pt.x, pt.y, tb.z); hitN = vec3(0.0, 0.15, -0.98); }
+      }
+    }
+  }
+
+  // 5. Graceful 3-Arch Stone Viaduct Bridge (crisp open semicircular arches at x = 4.90, 5.68, 6.46)
+  float tBr = (5.34 - ro.z) * invZ;
+  if (tBr < hitDist) {
+    vec3 pb = ro + rd * tBr;
+    float brMerlon = smoothstep(-0.2, 0.2, sin(pb.x * 15.0)) * 0.055;
+    if (pb.x >= 4.32 && pb.x <= 7.05 && pb.y >= 0.18 && pb.y <= 2.86 + brMerlon) {
+      float archCenter = clamp(4.90 + floor((pb.x - 4.90) / 0.78 + 0.5) * 0.78, 4.90, 6.46);
+      if (length(vec2(pb.x - archCenter, max(pb.y - 1.92, 0.0))) >= 0.315) {
+        hitDist = tBr; matId = 2.0; hitP = pb;
+        hitN = normalize(vec3((pb.x - archCenter) * 0.18, 0.08 + smoothstep(0.08, 0.0, abs(pb.y - 2.62)) * 0.42, -0.96));
+      }
+    }
+  }
+
+  // 6. Animated 3D Cascading Waterfall plunging off the mossy cliff into the mirror lake
+  float tWf = (3.78 - ro.z) * invZ;
+  if (tWf < hitDist) {
+    vec3 pw = ro + rd * tWf;
+    if (pw.y >= -0.06 && pw.y <= 1.84) {
+      float wfT = clamp((1.82 - pw.y) / 1.82, 0.0, 1.0);
+      float wfHalfW = mix(0.40, 0.58, wfT) + 0.036 * sin(pw.x * 17.0 + sin(pw.y * 4.2) * 0.6);
+      float dxW = pw.x - 3.62;
+      if (abs(dxW) <= wfHalfW) {
+        float wfZ = 4.22 - 0.80 * sqrt(wfT) * mix(1.0, wfT, 0.40);
+        float dHit = (wfZ - ro.z) * invZ;
+        if (dHit < hitDist) { hitDist = dHit; matId = 6.0; hitP = vec3(pw.x, pw.y, wfZ); hitN = normalize(vec3(dxW / wfHalfW * 0.34, 0.24, -0.91)); }
+      }
+    }
+  }
+}
+
+// Pointed Gothic windows + warm amber masonry bounce (branch-free icb table lookup!)
+float evalCastleWindows(vec3 p, vec3 n, out float warmBounce) {
+  warmBounce = 0.0;
+  if (abs(n.y) > 0.55 || n.z > 0.45) return 0.0;
+  int z0 = loopZero();
+  float w = 0.0;
+  float midRowX = clamp(2.00 + floor((p.x - 2.00) / 0.28 + 0.5) * 0.28, 2.00, 2.56);
+  float lowRowX = clamp(1.94 + floor((p.x - 1.94) / 0.32 + 0.5) * 0.32, 1.94, 2.58);
+  float eastRowX = clamp(3.86 + floor((p.x - 3.86) / 0.26 + 0.5) * 0.26, 3.86, 4.38);
+
+  for (int k = z0; k < 12; k++) {
+    vec4 g = WIN_GEOM[k];
+    vec4 m = WIN_META[k];
+    float dx = (g.x > 0.0) ? (p.x - g.x)
+             : (g.x > -1.5) ? (p.x - midRowX)
+             : (g.x > -2.5) ? (p.x - lowRowX)
+             : (g.x > -3.5) ? (p.x - eastRowX)
+             : (abs(p.x - 3.20) - 0.17);
+    float nx = abs(dx) / g.z, ny = (p.y - g.y) / g.w;
+    if (nx > 1.15 || abs(ny) > 1.15 || p.z > m.y) continue;
+    float flick = (m.w < 0.5) ? gCandleA : ((m.w < 1.5) ? gCandleB : gCandleC);
+    float archT = max((ny - 0.12) / 0.88, 0.0);
+    float archLim = (ny > 0.12) ? sqrt(max(0.0, 1.0 - archT * sqrt(archT))) * 1.02 : 1.0;
+    float shape = smoothstep(archLim + 0.09, archLim - 0.08, nx) * smoothstep(-1.05, -0.90, ny) * smoothstep(1.05, 0.90, ny);
+    float bar = mix(1.0, min(mix(0.32, 1.0, smoothstep(0.04, 0.13, nx)), mix(0.38, 1.0, smoothstep(0.04, 0.12, abs(ny - 0.10)))), m.x);
+    w = max(w, shape * bar * flick * m.z);
+  }
+
+  vec2 d1 = p.xy - vec2(2.28, 4.26), d2 = p.xy - vec2(2.26, 2.62), d3 = p.xy - vec2(4.36, 2.80), d4 = p.xy - vec2(3.20, 5.25);
+  warmBounce = (exp(-dot(d1, d1) * 1.7) * 0.68 + exp(-dot(d2, d2) * 1.8) * 0.56 + exp(-dot(d3, d3) * 2.0) * 0.76 + exp(-dot(d4, d4) * 1.7) * 0.44) * gCandleA;
+  return clamp(w, 0.0, 1.25);
+}
+
+float coniferCrest(float x, float freq, float amp, float seed) {
+  float g = x * freq + seed;
+  float id = floor(g), f = fract(g) - 0.5;
+  float h = 0.46 + 0.54 * hash12(vec2(id, seed));
+  float tip = clamp(1.0 - abs(f) * 2.35, 0.0, 1.0);
+  return tip * h * (0.82 + 0.18 * sin(tip * 18.0 + h * 6.0)) * amp;
+}
+
+vec3 evalTwilightMoonAndSky(vec3 rd, bool isRefl, out float crescent, out float moonHalo, out float mRad) {
+  float h = clamp(rd.y, 0.0, 1.0);
+  vec3 sky = isRefl
+    ? mix(mix(vec3(0.36, 0.38, 0.62), vec3(0.92, 0.62, 0.68), smoothstep(0.02, 0.16, h)),
+          mix(vec3(0.48, 0.48, 0.82), vec3(0.24, 0.28, 0.54), smoothstep(0.32, 0.62, h)), smoothstep(0.14, 0.34, h))
+    : mix(mix(vec3(1.02, 0.64, 0.60), vec3(0.42, 0.37, 0.70), smoothstep(0.0, 0.25, h)), vec3(0.14, 0.17, 0.38), smoothstep(0.22, 0.64, h));
+  vec2 mLocal = vec2(dot(rd, gMoonRight), dot(rd, gMoonUp));
+  mRad = length(mLocal);
+  float moonDisc = smoothstep(0.066, 0.058, mRad);
+  crescent = clamp(moonDisc - smoothstep(0.061, 0.052, length(mLocal - vec2(0.021, 0.018))) * 0.96, 0.0, 1.0);
+  moonHalo = exp(-mRad * 6.4) * 0.50 + exp(-mRad * 16.5) * 0.44;
+  float muGate = isRefl ? step(0.86, max(dot(rd, gMoonDir), 0.0)) : 1.0;
+  sky += vec3(0.62, 0.64, 0.92) * moonHalo * (isRefl ? 0.46 : 0.72)
+       + vec3(0.92, 0.88, 0.86) * moonDisc * (1.0 - crescent) * (isRefl ? 0.0 : 0.10)
+       + vec3(1.30, 1.26, 1.18) * crescent * muGate;
+  if (isRefl) {
+    sky += vec3(0.60, 0.38, 0.36) * exp(-sq((rd.x + 0.10) * 1.9)) * smoothstep(0.0, 0.10, h) * exp(-h * 4.2) * 0.82
+         + vec3(0.56, 0.60, 0.84) * exp(-sq((rd.x + 0.27) * 5.2)) * smoothstep(0.04, 0.28, h) * 0.44;
+  }
+  return sky;
+}
+
+vec3 evalTwilightBackdrop(vec3 rd, vec2 uv, float t, out float bgDens, out float bgDist, out float bgMat, out vec3 bgViewN) {
+  float crescent, moonHalo, mRad;
+  vec3 col = evalTwilightMoonAndSky(rd, false, crescent, moonHalo, mRad);
+  float peachGlow = clamp(exp(-sq((uv.y - 0.042) * 6.2)) * exp(-sq((uv.x + 0.08) * 1.55))
+                        + exp(-sq((uv.x + 0.14) * 2.0)) * exp(-max(uv.y + 0.04, 0.0) * 5.0) * 0.65, 0.0, 1.35);
+  col += vec3(0.76, 0.45, 0.36) * peachGlow * 0.88;
+
+  // Faint twinkling dusk stars (single loop-free grid pass)
+  float starGlow = 0.0;
+  if (rd.y > 0.14) {
+    vec2 sp = uv * 34.0 + vec2(13.7, 29.3);
+    vec2 cell = floor(sp), f = fract(sp) - 0.5;
+    float h1 = hash12(cell + 41.0);
+    if (h1 > 0.915) {
+      float h2 = hash12(cell * 1.9 + vec2(7.3, 19.1)), h3 = hash12(cell * 2.7 + vec2(17.1, 5.3));
+      float st = smoothstep(0.19, 0.03, length(f - (vec2(h2, h3) - 0.5) * 0.56)) * (0.55 + 0.45 * sin(t * (1.4 + h2 * 2.4) + h3 * TAU)) * smoothstep(0.14, 0.32, rd.y);
+      col += mix(vec3(0.86, 0.92, 1.06), vec3(1.06, 0.92, 0.68), step(0.65, h2)) * st;
+      starGlow = st * 0.86;
+    }
+  }
+
+  float cloudMask = 0.0;
+  if (rd.y > -0.02) {
+    vec2 cUv = vec2(uv.x * 2.2, uv.y * 3.8) + gCloudDrift;
+    float cA = vnoise2(cUv), cB = vnoise2(cUv * 2.15 - gCloudDrift * 0.7 + vec2(5.2, 2.8));
+    float veilPuff = exp(-dot((uv - vec2(-0.46, 0.215)) * vec2(4.0, 12.0), (uv - vec2(-0.46, 0.215)) * vec2(4.0, 12.0)));
+    float hornClear = 1.0 - 0.62 * exp(-dot((uv - vec2(-0.33, 0.21)) * 18.0, (uv - vec2(-0.33, 0.21)) * 18.0));
+    cloudMask = clamp((smoothstep(0.42, 0.76, cA * 0.62 + cB * 0.38) * smoothstep(-0.02, 0.09, uv.y) * smoothstep(0.50, 0.16, uv.y) * 0.74 + veilPuff * smoothstep(0.30, 0.72, cB) * 0.68) * hornClear, 0.0, 0.90);
+    col = mix(col, mix(mix(vec3(0.38, 0.33, 0.58), vec3(0.66, 0.44, 0.56), clamp(peachGlow, 0.0, 1.0)),
+                       mix(vec3(0.98, 0.76, 0.76), vec3(1.08, 1.04, 0.98), exp(-mRad * 4.4)),
+                       clamp(smoothstep(0.32, 0.74, cB) * 0.55 + exp(-mRad * 3.8) * 0.72, 0.0, 1.0)), cloudMask * 0.68);
+  }
+
+  // Diagonal volumetric moonbeam god-rays fanning down-right across the valley
+  vec2 fromMoon = uv - vec2(-0.38, 0.27);
+  float rayAlong = dot(fromMoon, vec2(0.73, -0.68)), rayAcross = dot(fromMoon, vec2(0.68, 0.73));
+  float rayFan = exp(-sq(rayAcross / (0.088 + max(rayAlong, 0.0) * 0.36))) * smoothstep(-0.01, 0.07, rayAlong) * smoothstep(1.08, 0.16, rayAlong);
+  float rWave = 0.5 + 0.5 * sin(rayAcross * 36.0 + sin(rayAcross * 9.0 + t * 0.3) * 0.9);
+  float godRays = rayFan * (0.36 + 0.64 * rWave * sqrt(rWave)) * 0.60;
+  col += mix(vec3(0.88, 0.84, 1.00), vec3(1.12, 0.88, 0.76), smoothstep(0.05, 0.62, rayAlong)) * godRays;
+
+  bgMat = (crescent > 0.36 || starGlow > 0.52) ? 0.96 : 0.0;
+  bgDist = 74.0; bgViewN = vec3(0.0, 0.0, 1.0);
+  float calmCenter = 1.0 - 0.25 * exp(-sq((uv.x + 0.04) * 2.8)) * smoothstep(0.02, 0.34, uv.y);
+  bgDens = clamp(max(clamp((0.08 + smoothstep(0.28, -0.05, uv.y) * (0.14 + clamp(peachGlow, 0.0, 1.0) * 0.15) + cloudMask * 0.28 + godRays * 0.64 + moonHalo * 0.30) * calmCenter, 0.05, 0.62), crescent * 0.88 + starGlow * 0.80), 0.05, 0.92);
+
+  // Distant misty valley mountain & midground conifer ridges
+  float farMtnY = -0.04 + 0.115 * exp(-sq((uv.x + 0.13) * 3.8)) + 0.065 * exp(-sq((uv.x - 0.03) * 4.5))
+                + 0.058 * exp(-sq((uv.x + 0.48) * 2.8)) + sin(uv.x * 11.0) * 0.012;
+  if (uv.y < farMtnY && uv.y > -0.22) {
+    float rim = smoothstep(0.026, 0.0, farMtnY - uv.y), mistH = smoothstep(farMtnY, -0.16, uv.y);
+    col = mix(col, mix(vec3(0.32, 0.29, 0.52), vec3(0.50, 0.46, 0.68), mistH * 0.65) + vec3(1.00, 0.68, 0.64) * rim * 0.58, 0.86);
+    bgDist = 52.0; bgMat = 0.46; bgViewN = normalize(vec3(0.18, 0.62, 0.76));
+    bgDens = clamp(0.20 + (1.0 - mistH) * 0.16 + rim * 0.18, 0.14, 0.52);
+  }
+
+  float pineH = max(-0.115 + smoothstep(0.05, -0.68, uv.x) * 0.23 + 0.024 * sin(uv.x * 5.2 + 0.6),
+                    -0.195 + smoothstep(0.58, 0.84, uv.x) * 0.34)
+              + coniferCrest(uv.x, 22.0, 0.036, 1.7) + coniferCrest(uv.x + 0.018, 35.0, 0.022, 8.3);
+  if (uv.y < pineH && uv.y > -0.24) {
+    float depth = clamp((pineH - uv.y) / 0.22, 0.0, 1.0);
+    float crestRim = smoothstep(0.020, 0.0, pineH - uv.y), valleyMist = smoothstep(pineH - 0.03, -0.17, uv.y);
+    vec3 pineCol = mix(vec3(0.16, 0.34, 0.33), vec3(0.08, 0.18, 0.24), depth)
+                 + mix(vec3(0.48, 0.58, 0.76), vec3(0.92, 0.70, 0.64), clamp(peachGlow, 0.0, 1.0)) * crestRim * 0.58
+                 + vec3(0.84, 0.78, 0.90) * godRays * 0.78;
+    col = mix(col, mix(pineCol, vec3(0.46, 0.52, 0.72), valleyMist * 0.58), 0.94);
+    bgDist = 34.0; bgMat = 0.50; bgViewN = normalize(vec3(-0.22, 0.56, 0.80));
+    bgDens = clamp(0.28 + depth * 0.18 + crestRim * 0.22 - valleyMist * 0.10, 0.18, 0.64);
+  }
+
+  // Pale periwinkle-lavender chasm mist directly behind the 3 viaduct arches
+  vec2 archUv = (uv - vec2(0.51, -0.105)) * vec2(6.6, 9.2);
+  float archMist = exp(-dot(archUv, archUv));
+  if (archMist > 0.02) {
+    col = mix(col, mix(vec3(0.70, 0.78, 1.06), vec3(0.98, 0.76, 0.80), smoothstep(-0.18, -0.01, uv.y)), clamp(archMist * 0.90, 0.0, 0.92));
+    bgDist = max(bgDist, 54.0); bgMat = 0.0;
+    bgDens = mix(bgDens, 0.36 + archMist * 0.24, clamp(archMist * 0.90, 0.0, 0.90));
+  }
+  return col;
+}
+
+vec3 evalCastleLakeReflection(vec3 lp, vec3 reflRd, float t, vec3 skyRefl, out float reflGlow) {
+  reflGlow = 0.0;
+  if (lp.z > 5.65 || reflRd.z < 0.05) return skyRefl;
+  vec2 rpRaw = lp.xy + reflRd.xy * ((5.65 - lp.z) / reflRd.z);
+  vec2 rp = vec2(rpRaw.x, rpRaw.y * 2.05 + 0.38);
+  vec3 col = skyRefl;
+
+  float pineRefY = max(smoothstep(0.4, -5.6, rp.x) * 3.2, smoothstep(5.4, 8.6, rp.x) * 3.4);
+  col = mix(col, vec3(0.14, 0.26, 0.34), step(rp.y, pineRefY) * 0.56);
+
+  // Compact castle silhouette reflection (cliff + spires + 3-arch viaduct)
+  bool inCliff = (rp.x > 0.85 && rp.x < 4.55 && rp.y > 0.0 && rp.y < 2.25);
+  bool inKeep = (rp.x > 0.95 && rp.x < 5.10 && rp.y >= 2.0 && rp.y < 3.65)
+             || (abs(rp.x - 1.16) < mix(0.42, 0.05, clamp((rp.y - 3.92) / 1.56, 0.0, 1.0)) && rp.y >= 2.0 && rp.y < 5.56)
+             || (abs(rp.x - 2.28) < mix(0.68, 0.05, clamp((rp.y - 4.66) / 1.24, 0.0, 1.0)) && rp.y >= 2.1 && rp.y < 5.95)
+             || (abs(rp.x - 3.20) < mix(0.56, 0.05, clamp((rp.y - 5.88) / 2.02, 0.0, 1.0)) && rp.y >= 2.2 && rp.y < 8.05)
+             || (abs(rp.x - 4.16) < mix(0.58, 0.06, clamp((rp.y - 4.32) / 1.10, 0.0, 1.0)) && rp.y >= 2.2 && rp.y < 5.42);
+  float archC = clamp(4.90 + floor((rp.x - 4.90) / 0.78 + 0.5) * 0.78, 4.90, 6.46);
+  bool inBridge = (rp.x > 4.35 && rp.x < 7.42 && rp.y > 0.25 && rp.y < 3.15 && (rp.x > 6.72 || length(vec2(rp.x - archC, max(rp.y - 1.92, 0.0))) >= 0.315));
+  if (inCliff || inKeep || inBridge) {
+    vec3 silCol = (rp.y > 4.35 && inKeep) ? vec3(0.30, 0.40, 0.72) : (inCliff && !inKeep ? vec3(0.18, 0.28, 0.34) : vec3(0.46, 0.44, 0.66));
+    col = mix(col, silCol, 0.66);
+  }
+
+  float rSin = 0.5 + 0.5 * sin(lp.z * 14.5 - t * 2.1 + sin(lp.x * 2.8) * 1.4);
+  float ripBands = 0.45 + 0.55 * rSin * mix(1.0, sqrt(rSin), 0.6);
+  vec2 w1 = (rp - vec2(2.28, 4.26)) * vec2(1.9, 0.65), w2 = (rp - vec2(2.26, 2.62)) * vec2(1.6, 0.75);
+  vec2 w3 = (rp - vec2(3.20, 5.50)) * vec2(2.1, 0.72), w4 = (rp - vec2(4.28, 3.15)) * vec2(1.6, 0.68);
+  vec2 wLan = (rp - vec2(archC, 3.04)) * vec2(2.8, 0.80);
+  float amberRef = clamp(((exp(-dot(w1, w1)) * 0.92 + exp(-dot(w2, w2)) * 0.88 + exp(-dot(w3, w3)) * 0.68 + exp(-dot(w4, w4)) * 0.95) * gCandleA
+                 + exp(-dot(wLan, wLan)) * step(4.40, rp.x) * step(rp.x, 6.95) * 0.82 * gCandleB) * ripBands, 0.0, 1.15);
+  col += vec3(1.18, 0.80, 0.34) * amberRef * 0.78;
+  reflGlow = amberRef * 0.75;
+
+  if (lp.z < 3.70) {
+    vec2 rWf = lp.xy + reflRd.xy * ((3.70 - lp.z) / reflRd.z);
+    float wfRef = exp(-sq((rWf.x - 3.62) * 1.65)) * smoothstep(2.4, 0.0, rWf.y) * step(-0.1, rWf.y);
+    float wfSpark = 0.50 + 0.50 * sin(lp.z * 14.0 + t * 4.2 + rWf.x * 7.0);
+    col = mix(col, vec3(0.84, 0.92, 1.04), wfRef * wfSpark * 0.68);
+    reflGlow += wfRef * wfSpark * 0.58;
+  }
+  return col;
+}
+
+void main() {
+  vec2 uv = screenUv(0.07);
+  float t = uTime;
+  int z0 = loopZero();
+  initCastleInvariants(t);
+
+  vec3 ro = vec3(0.0, 2.05, -9.20);
+  mat3 cam;
+  vec3 rd = camRay(ro, vec3(0.0, 2.75, 6.00), uv, 1.38, cam);
+  vec3 moonKey = normalize(vec3(-0.62, 0.58, -0.52));
+  vec3 horizonKey = normalize(vec3(-0.24, 0.16, 0.96));
+
+  // 1. Fast analytical 3D castle, cliff, viaduct & waterfall intersection (zero raymarching!)
+  float dist, matId;
+  vec3 hitP, hitN;
+  traceCastleAnalytical(ro, rd, dist, matId, hitP, hitN);
+
+  // 2. Analytic twilight mirror lake plane (y = 0.0)
+  float lakeT = (rd.y < -0.004) ? (-ro.y / rd.y) : -1.0;
+  bool hitCastle = (matId > 0.5);
+  bool hitLake = (lakeT > 0.5 && lakeT < 27.5) && (!hitCastle || lakeT < dist);
+
+  vec3 col = vec3(0.0), viewN = vec3(0.0, 0.0, 1.0);
+  float tBest = 74.0, metaMat = 0.0, asciiDens = 0.06;
+
+  if (hitLake) {
+    vec3 lp = ro + rd * lakeT;
+    float rW1 = sin(lp.z * 6.8 - t * 1.15 + sin(lp.x * 1.8) * 0.9) * 0.015;
+    float rW2 = sin(lp.z * 13.5 + lp.x * 2.4 - t * 1.75) * 0.008;
+    float wfD = length(lp.xz - vec2(3.62, 3.42));
+    float poolRing = sin(wfD * 14.0 - t * 3.8) * exp(-wfD * 0.90);
+    vec3 wn = normalize(vec3(rW2 * 0.55 + poolRing * 0.028, 1.0, rW1 + rW2 + poolRing * 0.036));
+    viewN = wn * cam; tBest = lakeT; metaMat = 0.25;
+
+    vec3 reflRd = reflect(rd, wn); reflRd.y = max(reflRd.y, 0.004);
+    float reflGlow = 0.0, rCr, rMh, rMr;
+    vec3 reflCol = evalCastleLakeReflection(lp, reflRd, t, evalTwilightMoonAndSky(reflRd, true, rCr, rMh, rMr), reflGlow);
+    float omW = clamp(1.0 - max(dot(wn, -rd), 0.0), 0.0, 1.0);
+    col = mix(vec3(0.14, 0.18, 0.34), reflCol, 0.62 + 0.34 * omW * omW);
+    float ripBand = 0.5 + 0.5 * sin(lp.z * 11.0 - t * 1.45 + sin(lp.x * 2.1) * 0.9);
+    col += mix(vec3(0.16, 0.17, 0.30), vec3(0.28, 0.20, 0.28), smoothstep(-3.0, 2.5, lp.x)) * (ripBand * 0.52);
+    float foamRing = exp(-wfD * 1.28) * (0.50 + 0.50 * sin(wfD * 15.0 - t * 4.2));
+    col = mix(col, vec3(0.92, 0.96, 1.04), clamp(foamRing * 0.80, 0.0, 0.84));
+    col = mix(col, vec3(0.44, 0.48, 0.68), expFog(lakeT, 12.0, 0.070) * 0.52);
+    float lakeLum = dot(col, vec3(0.30, 0.55, 0.15));
+    asciiDens = clamp(max(clamp(0.28 + lakeLum * 0.28 + ripBand * 0.13 + reflGlow * 0.14, 0.26, 0.71), foamRing * 0.84), 0.26, 0.86);
+  } else if (hitCastle) {
+    vec3 p = hitP, n = hitN;
+    viewN = n * cam; tBest = dist;
+    float diff = clamp(dot(n, moonKey), 0.0, 1.0);
+    float backRim = clamp(dot(n, horizonKey), 0.0, 1.0);
+    float skyDiff = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    float omC = clamp(1.0 - max(dot(n, -rd), 0.0), 0.0, 1.0);
+    float fres = omC * omC;
+
+    if (matId < 1.5) {
+      float rockTex = vnoise2(vec2(p.x * 2.8 + p.z * 1.6, p.y * 2.1));
+      float strata = 0.78 + 0.22 * sin(p.y * 9.0 + rockTex * 3.2);
+      float moss = smoothstep(0.26, 0.66, n.y) * smoothstep(0.24, 0.68, rockTex + 0.22);
+      vec3 albedo = mix(mix(vec3(0.26, 0.24, 0.34), vec3(0.62, 0.52, 0.54), rockTex * 0.70 + 0.22) * strata,
+                        mix(vec3(0.14, 0.38, 0.28), vec3(0.36, 0.66, 0.44), diff * 0.65 + rockTex * 0.35), moss * 0.86);
+      vec3 lit = albedo * (vec3(0.42, 0.46, 0.66) * skyDiff + vec3(0.94, 0.92, 1.02) * diff * 0.98)
+               + vec3(0.86, 0.66, 0.66) * fres * (0.24 + 0.34 * backRim)
+               + vec3(1.05, 0.66, 0.26) * exp(-dot(p.xy - vec2(2.3, 2.3), p.xy - vec2(2.3, 2.3)) * 0.78) * 0.38 * gCandleA;
+      col = mix(lit, vec3(0.36, 0.40, 0.58), expFog(dist, 12.0, 0.028) * 0.28);
+      metaMat = 0.50;
+      asciiDens = clamp(0.28 + diff * 0.30 + fres * 0.22 + moss * 0.12, 0.22, 0.80);
+    } else if (matId < 2.5) {
+      float row = floor(p.y * 6.5);
+      float mortar = 0.76 + 0.24 * smoothstep(0.04, 0.14, fract(p.y * 6.5)) * smoothstep(0.04, 0.12, fract((p.x + p.z) * 3.8 + mod(row, 2.0) * 0.5));
+      float stoneN = vnoise2(vec2(p.x * 3.6 + p.z * 2.4, p.y * 3.6));
+      vec3 stone = mix(vec3(0.40, 0.38, 0.52), vec3(0.84, 0.78, 0.88), stoneN * 0.58 + 0.32) * mortar;
+      float ivyMask = smoothstep(4.2, 2.1, p.y) * smoothstep(4.60, 4.10, p.x) * smoothstep(0.50, 0.76, stoneN * 0.7 + 0.3 * sin(p.x * 4.5 + p.y * 2.5));
+      stone = mix(stone, vec3(0.18, 0.48, 0.34), ivyMask * 0.66);
+      float warmBounce = 0.0;
+      float winMask = evalCastleWindows(p, n, warmBounce);
+      vec3 lit = stone * (vec3(0.48, 0.50, 0.70) * skyDiff + vec3(0.98, 0.94, 1.02) * diff * 0.92)
+               + vec3(0.84, 0.72, 0.80) * fres * (0.24 + 0.28 * backRim) + vec3(1.12, 0.70, 0.26) * warmBounce * 0.72;
+      col = mix(lit, mix(vec3(1.14, 0.72, 0.22), vec3(1.44, 1.12, 0.56), smoothstep(0.22, 0.92, winMask)), clamp(winMask, 0.0, 1.0));
+      col = mix(col, vec3(0.36, 0.36, 0.56), expFog(dist, 14.0, 0.022) * (winMask > 0.3 ? 0.06 : 0.18));
+      metaMat = (winMask > 0.40) ? 0.95 : 0.54;
+      asciiDens = clamp(max(clamp(0.34 + diff * 0.24 + fres * 0.14 + (1.0 - mortar) * 0.10, 0.28, 0.72), winMask * 0.90), 0.28, 0.92);
+    } else if (matId < 3.5) {
+      float shingle = 0.82 + 0.18 * sin(p.y * 22.0 + sin((p.x + p.z) * 14.0) * 0.8);
+      vec3 slate = mix(vec3(0.24, 0.34, 0.60), vec3(0.56, 0.68, 0.96), diff * 0.65 + 0.24) * shingle;
+      col = mix(slate * (0.68 + 0.40 * skyDiff) + vec3(0.82, 0.84, 0.98) * fres * (0.26 + 0.22 * diff), vec3(0.38, 0.38, 0.58), expFog(dist, 14.0, 0.018) * 0.16);
+      metaMat = 0.52;
+      asciiDens = clamp(0.42 + diff * 0.22 + fres * 0.12, 0.34, 0.74);
+    } else if (matId < 4.5) {
+      col = vec3(0.86, 0.84, 0.96) * (0.72 + 0.36 * diff) + vec3(1.02, 0.90, 0.78) * fres * 0.36;
+      metaMat = 0.52; asciiDens = 0.56;
+    } else {
+      float streak = smoothstep(0.16, 0.78, n2Fast(vec2(p.x * 18.0, p.y * 2.4 + t * 3.2)));
+      float foam = smoothstep(0.62, 0.04, p.y) * 0.62 + smoothstep(1.52, 1.82, p.y) * 0.44;
+      col = mix(vec3(0.44, 0.68, 0.88), vec3(1.10, 1.15, 1.24), clamp(streak * 0.84 + foam, 0.0, 1.0)) + vec3(0.64, 0.76, 0.96) * fres * 0.36;
+      metaMat = 0.25;
+      asciiDens = clamp(0.58 + streak * 0.30 + smoothstep(0.62, 0.04, p.y) * 0.14, 0.48, 0.92);
+    }
+  } else {
+    col = evalTwilightBackdrop(rd, uv, t, asciiDens, tBest, metaMat, viewN);
+  }
+
+  // 3. Three tiny glowing amber bridge lanterns along the 3-arch viaduct parapet
+  if (rd.z > 0.05) {
+    float tLan = (5.34 - ro.z) / rd.z;
+    if (tLan > 0.5 && tLan < tBest + 0.6) {
+      vec3 pl = ro + rd * tLan;
+      for (int l = z0; l < 3; l++) {
+        float lx = 4.90 + float(l) * 0.78;
+        float flick = (l == 0) ? gCandleA : ((l == 1) ? gCandleB : gCandleC);
+        vec2 dl = pl.xy - vec2(lx, 3.04);
+        float d2 = dot(dl, dl);
+        col += vec3(1.26, 0.84, 0.30) * (exp(-d2 * 48.0) * 1.22 + exp(-d2 * 6.5) * 0.32) * flick;
+        if (d2 < 0.010 && tLan < tBest) { tBest = tLan; metaMat = 0.96; asciiDens = max(asciiDens, 0.90); }
+      }
+    }
+  }
+
+  // 4. Drifting luminous valley mist ribbons & waterfall splash spray
+  float valleyBand = exp(-sq((uv.y + 0.118 - 0.022 * sin(uv.x * 4.2 - t * 0.09)) * 14.0)) * smoothstep(0.56, -0.35, uv.x);
+  float cliffBaseBand = exp(-sq((uv.y + 0.155) * 18.0)) * smoothstep(0.02, 0.24, uv.x) * smoothstep(0.72, 0.44, uv.x);
+  float mistRibbon = clamp((valleyBand * 0.56 + cliffBaseBand * 0.40) * smoothstep(0.26, 0.74, vnoise2(vec2(uv.x * 4.4 - t * 0.055, uv.y * 8.5 + 1.3))), 0.0, 0.62);
+  vec2 wfSprayUv = (uv - vec2(0.32, -0.275)) * vec2(7.0, 14.0);
+  float wfSpray = exp(-dot(wfSprayUv, wfSprayUv)) * (0.55 + 0.45 * sin(uv.x * 38.0 + uv.y * 28.0 - t * 3.2)) * 0.66;
+  float totalMist = clamp(mistRibbon + wfSpray, 0.0, 0.76);
+  if (totalMist > 0.01) {
+    col = mix(col, mix(vec3(0.56, 0.64, 0.82), vec3(0.88, 0.94, 1.04), clamp(wfSpray * 1.4, 0.0, 1.0)), totalMist * 0.68);
+    asciiDens = clamp(asciiDens + totalMist * 0.24, 0.06, 0.90);
+    if (wfSpray > 0.28) metaMat = 0.25;
+  }
+
+  // 5. Soft foreground enchanted forest pines, mossy shore boulders & upper-right leafy canopy
+  float fgPines = 0.0, pRim = 0.0;
+  for (int k = z0; k < 4; k++) {
+    vec4 pt = FG_PINE_GEOM[k];
+    vec2 pm = FG_PINE_META[k];
+    float ty = (uv.y - pt.y) / pt.z;
+    if (ty < -0.02 || ty > 1.04) continue;
+    float dx = uv.x - (pt.x + gBreeze * pm.x * ty * ty);
+    float trunk = smoothstep(pt.w * 0.16, pt.w * 0.06, abs(dx)) * step(ty, 0.22) * step(0.0, ty);
+    float u = max(1.0 - ty, 0.0);
+    float halfW = pt.w * u * (0.90 + 0.10 * sqrt(u)) * (0.56 + 0.44 * (1.0 - fract(ty * 7.5))) * smoothstep(0.03, 0.18, ty);
+    float jagW = halfW * (0.84 + 0.16 * sin(ty * 46.0 + abs(dx) * 85.0));
+    float crown = smoothstep(jagW + 0.008, jagW - 0.008, abs(dx)) * step(0.04, ty) * step(ty, 1.0);
+    fgPines = max(fgPines, max(trunk, crown));
+    pRim = max(pRim, smoothstep(-0.15, 0.92, (dx * pm.y) / max(halfW, 0.01)) * crown);
+  }
+  if (fgPines > 0.02) {
+    col = mix(col, mix(vec3(0.075, 0.165, 0.175), vec3(0.22, 0.42, 0.34), pRim * 0.72) + vec3(0.46, 0.52, 0.70) * pRim * 0.38, fgPines * 0.92);
+    tBest = min(tBest, 5.2); metaMat = 0.72;
+    viewN = normalize(vec3((uv.x < 0.0 ? 0.5 : -0.5), 0.25, 0.82));
+    asciiDens = mix(asciiDens, 0.36 + pRim * 0.30, fgPines);
+  }
+
+  if (uv.y < -0.31) {
+    float bNoise = (vnoise2(uv * 14.0) - 0.5) * 0.26;
+    float fgRock = max(smoothstep(1.08, 0.82, length((uv - vec2(-0.56, -0.46)) * vec2(3.6, 8.8)) + bNoise),
+                       smoothstep(1.08, 0.82, length((uv - vec2(0.58, -0.46)) * vec2(3.8, 9.2)) + bNoise));
+    if (fgRock > 0.02) {
+      float mossTop = smoothstep(-0.46, -0.37, uv.y) * smoothstep(0.25, 0.72, bNoise + 0.55);
+      col = mix(col, mix(vec3(0.10, 0.14, 0.20), vec3(0.22, 0.46, 0.32), mossTop * 0.86) + vec3(0.38, 0.48, 0.64) * smoothstep(-0.43, -0.35, uv.y) * 0.28, fgRock * 0.92);
+      tBest = min(tBest, 4.4); metaMat = 0.72; asciiDens = mix(asciiDens, 0.38 + mossTop * 0.24, fgRock);
+    }
+  }
+
+  if (uv.x > 0.50 && uv.y > 0.34) {
+    float leafN = vnoise2(uv * 14.0 + vec2(gBreeze * 1.6, 0.0));
+    float cx = max(uv.x - 0.50, 0.0) * 1.45;
+    float bEdge = 0.51 - cx * mix(1.0, sqrt(cx), 0.5) * 0.42 + (leafN - 0.5) * 0.11;
+    float canopy = smoothstep(bEdge - 0.035, bEdge + 0.025, uv.y) * smoothstep(0.50, 0.58, uv.x);
+    if (canopy > 0.02) {
+      col = mix(col, mix(vec3(0.06, 0.14, 0.14), vec3(0.18, 0.36, 0.28), leafN * 0.80) + vec3(0.32, 0.38, 0.56) * smoothstep(0.04, 0.0, uv.y - bEdge) * 0.26, canopy * 0.85);
+      metaMat = 0.78; asciiDens = mix(asciiDens, 0.38 + leafN * 0.18, canopy);
+    }
+  }
+
+  // 6. Warm golden fireflies / arcane motes drifting slowly upward through the twilight air
+  float ffBand = smoothstep(0.16, -0.14, uv.y) * smoothstep(-0.52, -0.42, uv.y);
+  if (ffBand > 0.01) {
+    for (int f = z0; f < 2; f++) {
+      float ff = float(f);
+      vec2 fUv = uv * ((f == 0) ? vec2(11.0, 8.5) : vec2(17.0, 12.5)) + vec2(sin(t * 0.14 + ff * 2.1) * 0.35, -t * (0.095 + ff * 0.045));
+      vec2 fCell = floor(fUv), fFrac = fract(fUv) - 0.5;
+      float fSeed = hash12(fCell + vec2(ff * 31.7, 17.3));
+      if (fSeed > 0.83 - ff * 0.03) {
+        float fA = hash12(fCell * 1.7 + vec2(9.1, 23.4)), fB = hash12(fCell * 2.3 + vec2(19.7, 4.3));
+        float dF = length(fFrac - (vec2(fA, fB) - 0.5) * 0.52 - vec2(sin(t * (0.9 + fA) + fB * TAU) * 0.18, cos(t * (0.7 + fB) + fA * TAU) * 0.14));
+        float pWave = 0.5 + 0.5 * sin(t * (1.8 + fA * 2.2) + fSeed * TAU);
+        float pulse = (0.28 + 0.72 * pWave * pWave) * ffBand * mix(0.42, 1.0, smoothstep(0.10, 0.46, abs(uv.x)) + smoothstep(-0.22, -0.44, uv.y));
+        float core = smoothstep(0.10 - ff * 0.015, 0.018, dF) * pulse;
+        col += vec3(1.32, 0.98, 0.42) * core * 1.20 + vec3(1.02, 0.70, 0.24) * exp(-dF * dF * 20.0) * pulse * (0.48 - ff * 0.10);
+        if (core > 0.26) { asciiDens = max(asciiDens, 0.86); metaMat = 0.98; tBest = min(tBest, 3.0 + ff * 2.0); }
+      }
+    }
+  }
+
+  col *= 1.0 - 0.13 * clamp(dot(uv * vec2(0.64, 0.84), uv * vec2(0.64, 0.84)), 0.0, 1.4);
+  outColor = vec4(vibrantTone(col * 1.06, 1.18), asciiDens);
+  outMeta = packMeta(viewN, tBest, metaMat);
+}
+`;
+
+/* ==========================================================================
    PASS 2: NORMAL- & DEPTH-AWARE ASCII COMPOSITOR (WITH 320ms CROSSFADE)
    ========================================================================== */
 
@@ -2185,7 +2770,7 @@ void main() {
    ========================================================================== */
 
 const SCENE_SOURCES = Object.freeze({
-  underwater: FRAG_UNDERWATER, beach: FRAG_BEACH, milkyway: FRAG_MILKYWAY, dragon: FRAG_DRAGON, kyoto: FRAG_KYOTO
+  underwater: FRAG_UNDERWATER, beach: FRAG_BEACH, milkyway: FRAG_MILKYWAY, dragon: FRAG_DRAGON, kyoto: FRAG_KYOTO, castle: FRAG_CASTLE
 });
 const POST_UNIFORM_NAMES = Object.freeze([
   'uScene', 'uMeta', 'uAtlas', 'uPrevFrame', 'uGrid', 'uAtlasCount', 'uBaseBg', 'uLightMode', 'uCrossfade'
@@ -2350,7 +2935,7 @@ export function createAsciiBackground({
 
   let vao = null, postEntry = null, fbo = null, colorTex = null, metaTex = null, atlasTex = null;
   let fadePrevFbo = null, fadePrevTex = null, fadePrevW = 0, fadePrevH = 0, dummyPrevTex = null;
-  let fadeActive = false, fadeStartMs = 0, fadeMix = 0, fallback = null;
+  let fadeActive = false, fadeStartMs = 0, fadeMix = 0, compileHoldingPrev = false, fallback = null;
   const sceneEntries = Object.create(null);
   const prewarmTimers = [];
 
@@ -2366,7 +2951,7 @@ export function createAsciiBackground({
 
   const isBlocked = () => destroyed || document.hidden || currentScene === 'off' || contextLost || paused || contentSkipped;
   const clearTimer = (id) => { if (id) window.clearTimeout(id); return 0; };
-  const cancelCrossfade = () => { fadeActive = false; fadeStartMs = 0; fadeMix = 0; };
+  const cancelCrossfade = () => { fadeActive = false; fadeStartMs = 0; fadeMix = 0; compileHoldingPrev = false; };
   const bindVaoCached = () => { if (!glState.vaoBound && vao) { gl.bindVertexArray(vao); glState.vaoBound = true; } };
   const bindFboCached = (target) => { if (glState.fbo !== target) { gl.bindFramebuffer(gl.FRAMEBUFFER, target); glState.fbo = target; } };
   const useProgramCached = (prog) => { if (glState.program !== prog) { gl.useProgram(prog); glState.program = prog; } };
@@ -2440,19 +3025,9 @@ export function createAsciiBackground({
     if (isPost) {
       initPostUniforms(entry);
     } else {
+      // Link & cache uniforms only; defer driver PSO creation until a scene is actually rendered
       entry.uniforms = { uRes: gl.getUniformLocation(entry.prog, 'uRes'), uTime: gl.getUniformLocation(entry.prog, 'uTime') };
       entry.lastW = entry.lastH = -1;
-      if (fbo && vao) {
-        bindVaoCached();
-        bindFboCached(fbo);
-        setViewportCached(1, 1);
-        useProgramCached(entry.prog);
-        gl.uniform2f(entry.uniforms.uRes, 2, 2);
-        gl.uniform1f(entry.uniforms.uTime, 1.0);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-        bindFboCached(null);
-        gl.flush();
-      }
     }
     return true;
   }
@@ -2475,19 +3050,40 @@ export function createAsciiBackground({
     return true;
   }
 
-  function schedulePrewarm() {
-    if (!glReady || staticHold || isBlocked()) return;
-    clearPrewarmTimers();
-    let delay = 1200;
+  function hasPendingCompile() {
     for (const name of RENDERABLE_SCENES) {
-      if (sceneEntries[name]) continue;
-      prewarmTimers.push(window.setTimeout(() => {
-        if (staticHold || isBlocked()) return;
-        const entry = kickCompileScene(name);
-        if (entry && !parallelExt && !document.hidden && !paused) pollProgramReady(entry, false);
-      }, delay));
-      delay += parallelExt ? 750 : 950;
+      const e = sceneEntries[name];
+      if (e && !e.ready && !e.failed) return true;
     }
+    return false;
+  }
+
+  function queueNextPrewarmStep(delayMs) {
+    if (!glReady || staticHold || isBlocked() || !parallelExt) return;
+    clearPrewarmTimers();
+    const tid = window.setTimeout(() => {
+      prewarmTimers.length = 0;
+      if (staticHold || isBlocked() || !parallelExt) return;
+      // Never compete with an active scene compile, crossfade, or another in-flight prewarm link
+      const activeEntry = sceneEntries[currentScene];
+      if (fadeActive || (activeEntry && !activeEntry.ready && !activeEntry.failed) || hasPendingCompile()) {
+        queueNextPrewarmStep(900);
+        return;
+      }
+      for (const name of RENDERABLE_SCENES) {
+        if (!sceneEntries[name]) {
+          kickCompileScene(name);
+          queueNextPrewarmStep(1200);
+          return;
+        }
+      }
+    }, delayMs);
+    prewarmTimers.push(tid);
+  }
+
+  function schedulePrewarm() {
+    if (!glReady || staticHold || isBlocked() || !parallelExt) return;
+    queueNextPrewarmStep(1500);
   }
 
   function rebuildFboAndAtlas() {
@@ -2536,6 +3132,7 @@ export function createAsciiBackground({
     const ndpr = Math.min(rawDpr, MAX_DPR), nAtlasDpr = Math.min(rawDpr, MAX_ATLAS_DPR);
     if (nw === W && nh === H && ndpr === dpr && nAtlasDpr === atlasDpr) return false;
     W = nw; H = nh; dpr = ndpr; atlasDpr = nAtlasDpr;
+    compileHoldingPrev = false;
     if (glReady && !contextLost) {
       canvas.width = Math.max(1, Math.round(W * dpr));
       canvas.height = Math.max(1, Math.round(H * dpr));
@@ -2558,6 +3155,7 @@ export function createAsciiBackground({
   }
 
   function drawScenePass(entry, t) {
+    entry.drawn = true;
     bindVaoCached();
     bindFboCached(fbo);
     setViewportCached(fboW, fboH);
@@ -2636,10 +3234,14 @@ export function createAsciiBackground({
     const entry = kickCompileScene(currentScene);
     if (!entry || !postEntry?.ready || !fbo || !atlasTex) return false;
     if (!pollProgramReady(entry, false)) {
-      if (fadeActive && fadePrevTex) drawPostPass(null, currentScene, 1.0, fadePrevTex);
-      else clearWithSceneBase(currentScene);
+      if (!compileHoldingPrev) {
+        if (fadeActive && fadePrevTex) drawPostPass(null, currentScene, 1.0, fadePrevTex);
+        else clearWithSceneBase(currentScene);
+        compileHoldingPrev = true;
+      }
       return false;
     }
+    compileHoldingPrev = false;
 
     drawScenePass(entry, t);
 
@@ -2678,7 +3280,9 @@ export function createAsciiBackground({
     raf = 0;
     if (isBlocked()) { lastNow = 0; return; }
 
-    if (parallelExt && !staticHold) {
+    const entry = sceneEntries[currentScene];
+    const waitingCompile = Boolean(entry && !entry.ready && !entry.failed);
+    if (parallelExt && !staticHold && !waitingCompile && !fadeActive) {
       for (const name of RENDERABLE_SCENES) {
         const e = sceneEntries[name];
         if (e && !e.ready && !e.failed && pollProgramReady(e, false)) break;
@@ -2686,8 +3290,6 @@ export function createAsciiBackground({
     }
 
     const minInterval = 1000 / (windowFocused ? ACTIVE_FPS : BLURRED_FPS);
-    const entry = sceneEntries[currentScene];
-    const waitingCompile = Boolean(entry && !entry.ready && !entry.failed);
     if (!waitingCompile && !fadeActive && lastNow && (now - lastNow) < (minInterval - 2)) {
       scheduleNextFrame(minInterval - (now - lastNow) - 4);
       return;
@@ -2695,10 +3297,11 @@ export function createAsciiBackground({
 
     const dt = lastNow ? Math.min(0.14, (now - lastNow) / 1000) : 0;
     lastNow = now;
-    if (!isStaticOnly()) simT += dt;
+    if (!isStaticOnly() && !waitingCompile) simT += dt;
     const painted = renderFrame(simT, now);
     if (isStaticOnly() && painted && !fadeActive) return;
-    if (waitingCompile || fadeActive) raf = window.requestAnimationFrame(frame);
+    if (fadeActive && painted) raf = window.requestAnimationFrame(frame);
+    else if (waitingCompile) scheduleNextFrame(32);
     else scheduleNextFrame(Math.max(0, minInterval - 8));
   }
 
@@ -2816,10 +3419,22 @@ export function createAsciiBackground({
       }
 
       currentScene = s;
+      compileHoldingPrev = false;
+      clearPrewarmTimers();
       canvas.style.opacity = String(currentOpacity);
-      kickCompileScene(currentScene);
+      const nextEntry = kickCompileScene(currentScene);
       stop();
       if (paused) return;
+      // Defer first-ever GPU draw of a newly linked scene by one RAF so click UI feedback & CSS paint commit immediately
+      if (!isStaticOnly() && nextEntry && !nextEntry.drawn) {
+        if (fadeActive && fadePrevTex) {
+          drawPostPass(null, currentScene, 1.0, fadePrevTex);
+          compileHoldingPrev = true;
+        }
+        lastNow = 0;
+        start();
+        return;
+      }
       const nowMs = performance.now();
       const painted = renderFrame(simT, nowMs);
       if (isStaticOnly() && painted) { stop(); return; }
@@ -2861,6 +3476,13 @@ export function createAsciiBackground({
       if (!paused && !contentSkipped) start();
     },
     prewarm() { schedulePrewarm(); },
+    prewarmScene(name) {
+      if (!glReady || contextLost || staticHold || isBlocked() || !parallelExt) return;
+      if (!SCENE_SOURCES[name] || sceneEntries[name]) return;
+      clearPrewarmTimers();
+      kickCompileScene(name);
+      queueNextPrewarmStep(1800);
+    },
     refresh() {
       resizeTimer = clearTimer(resizeTimer);
       if (paused || contentSkipped) return;

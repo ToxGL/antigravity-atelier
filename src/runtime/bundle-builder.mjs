@@ -725,6 +725,7 @@ ${compiledModules}
         sound: soundController,
         version: VERSION,
         onOpen() { if (!pdfViewerActive && !zenHidden) asciiController?.prewarm?.(); },
+        onSceneHover(sceneId) { if (!pdfViewerActive && !zenHidden) asciiController?.prewarmScene?.(sceneId); },
         onConfigChange(_nextCfg, patch) { updateLocalConfig(patch, true); },
         onUninstall() { sendHostControl({ action: 'uninstall' }); destroyAtelier(); }
       });

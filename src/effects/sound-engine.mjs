@@ -23,7 +23,8 @@ const SCENE_PORTAL_TUNING = Object.freeze({
   beach: [1.08, 0.56, 14000],
   milkyway: [1.0, 0.64, 13500],
   dragon: [0.94, 0.62, 11200],
-  kyoto: [0.88, 0.6, 7800]
+  kyoto: [0.88, 0.6, 7800],
+  castle: [1.04, 0.62, 12800]
 });
 
 const MASTER_HEADROOM = 0.56;

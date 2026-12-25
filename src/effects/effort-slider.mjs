@@ -14,7 +14,7 @@ const LEVEL_CATALOG = Object.freeze({
 });
 
 const DEFAULT_LEVEL_IDS = Object.freeze(['low', 'medium', 'high', 'xhigh']);
-const VALID_SCENES = new Set(['milkyway', 'underwater', 'beach', 'dragon', 'kyoto', 'off']);
+const VALID_SCENES = new Set(['milkyway', 'underwater', 'beach', 'dragon', 'kyoto', 'castle', 'off']);
 const LIGHT_SCENES = new Set(['beach', 'dragon']);
 const MAX_DPR = 2;
 const THUMB_HALF_W = 6; // 12px crystal thumb -> 0%..100% full trough travel

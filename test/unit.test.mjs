@@ -59,6 +59,7 @@ import {
 } from '../src/cli/start.mjs';
 import { parseSetupArgs, startSetupServer } from '../src/cli/setup.mjs';
 import { ICON_NAMES } from '../src/ui/icons.mjs';
+import { createSettingsPopover } from '../src/ui/settings-popover.mjs';
 import { SCENE_PALETTES, SCENE_CROSSFADE_MS, getSceneColors } from '../src/effects/ascii-canvas.mjs';
 import { isLightEffortScene } from '../src/effects/effort-slider.mjs';
 import {
@@ -120,7 +121,7 @@ test('schema v4: DEFAULT_CONFIG is scene-driven (no palette or mode keys) and VA
   assert.ok(Object.isFrozen(DEFAULT_CONFIG));
   assert.equal(Object.hasOwn(DEFAULT_CONFIG, 'palette'), false);
   assert.equal(Object.hasOwn(DEFAULT_CONFIG, 'mode'), false);
-  assert.deepEqual([...VALID_ASCII_SCENES], ['off', 'underwater', 'beach', 'milkyway', 'dragon', 'kyoto']);
+  assert.deepEqual([...VALID_ASCII_SCENES], ['off', 'underwater', 'beach', 'milkyway', 'dragon', 'kyoto', 'castle']);
   assert.equal(VALID_SCENES, VALID_ASCII_SCENES);
   assert.deepEqual([...VALID_EFFORT_LEVELS], ['low', 'medium', 'high', 'xhigh']);
   assert.ok(Object.isFrozen(VALID_SOUND_PROFILES));
@@ -142,9 +143,11 @@ test('schema v4: DEFAULT_CONFIG is scene-driven (no palette or mode keys) and VA
 
   assert.equal(SCENE_PALETTE_MAP.milkyway, 'milkyway');
   assert.equal(SCENE_PALETTE_MAP.dragon, 'dragon');
+  assert.equal(SCENE_PALETTE_MAP.castle, 'castle');
   assert.equal(getPaletteForScene('underwater'), 'underwater');
   assert.equal(getPaletteForScene('beach'), 'beach');
   assert.equal(getPaletteForScene('dragon'), 'dragon');
+  assert.equal(getPaletteForScene('castle'), 'castle');
   assert.equal(getPaletteForScene('off'), 'off');
   assert.equal(getPaletteForScene('bogus'), 'milkyway');
 });
@@ -339,6 +342,7 @@ test('effort-slider: beach and dragon are treated as light daylight scenes while
   assert.equal(isLightEffortScene('milkyway'), false);
   assert.equal(isLightEffortScene('underwater'), false);
   assert.equal(isLightEffortScene('kyoto'), false);
+  assert.equal(isLightEffortScene('castle'), false);
   assert.equal(isLightEffortScene('off'), false);
   assert.equal(isLightEffortScene('bogus'), false);
   assert.equal(isLightEffortScene(null), false);
@@ -3272,9 +3276,10 @@ test('kyoto & crossfade v6: Kyoto Rain warm-dark palette/tokens/shader, sound po
   // 3. FXC anti-unroll invariant: every `for (` loop in FRAG_KYOTO must start from a loopZero()-derived variable
   const asciiSrc = await fs.readFile(path.join(ROOT_DIR, 'src/effects/ascii-canvas.mjs'), 'utf8');
   const kyotoStart = asciiSrc.indexOf('const FRAG_KYOTO = GLSL_COMMON +');
+  const castleStart = asciiSrc.indexOf('const FRAG_CASTLE = GLSL_COMMON +');
   const postStart = asciiSrc.indexOf('const FRAG_ASCII_POST =');
-  assert.ok(kyotoStart > 0 && postStart > kyotoStart);
-  const kyotoShader = asciiSrc.slice(kyotoStart, postStart);
+  assert.ok(kyotoStart > 0 && castleStart > kyotoStart && postStart > castleStart);
+  const kyotoShader = asciiSrc.slice(kyotoStart, castleStart);
   const loopMatches = [...kyotoShader.matchAll(/for\s*\(\s*int\s+\w+\s*=\s*([^;]+);/g)];
   assert.ok(loopMatches.length >= 3, 'Expected multiple procedural loops in FRAG_KYOTO');
   for (const m of loopMatches) {
@@ -3282,6 +3287,204 @@ test('kyoto & crossfade v6: Kyoto Rain warm-dark palette/tokens/shader, sound po
       !/^\d+$/.test(m[1].trim()),
       `FRAG_KYOTO loop initializer "${m[1].trim()}" must use loopZero()-guarded start variable to avoid D3D11 FXC unrolling`
     );
+  }
+});
+
+test('castle scene: Enchanted Castle twilight palette/tokens/shader, sound portal, FXC loopZero invariant, and 3x2 settings cards', async () => {
+  // 1. Schema & palette contract for castle
+  assert.ok(VALID_ASCII_SCENES.includes('castle'), 'VALID_ASCII_SCENES must include castle');
+  assert.equal(SCENE_PALETTE_MAP.castle, 'castle');
+  assert.equal(getPaletteForScene('castle'), 'castle');
+  assert.equal(sanitizeConfig({ asciiScene: 'castle' }).asciiScene, 'castle');
+  assert.equal(sanitizeConfig({ scene: 'castle' }).asciiScene, 'castle');
+  assert.equal(sanitizeConfig({ palette: 'castle' }).asciiScene, 'castle');
+  assert.equal(isLightEffortScene('castle'), false, 'Enchanted Castle is a dark twilight scene');
+  assert.ok(SCENE_PALETTES.castle && Object.isFrozen(SCENE_PALETTES.castle));
+  assert.equal(SCENE_PALETTES.castle.id, 'castle');
+  assert.equal(getSceneColors('castle'), SCENE_PALETTES.castle);
+  for (const field of ['sidebar', 'canvas', 'card', 'raised', 'accent', 'accent2', 'text', 'highlight']) {
+    assert.equal(typeof SCENE_PALETTES.castle[field], 'string', `Expected castle.${field} string`);
+    assert.ok(/^#[0-9a-f]{6}$/i.test(SCENE_PALETTES.castle[field]), `Expected 6-digit hex for castle.${field}`);
+  }
+  assert.ok(Array.isArray(SCENE_PALETTES.castle.swatches) && SCENE_PALETTES.castle.swatches.length >= 4);
+  assert.ok(hexLuminance(SCENE_PALETTES.castle.canvas) < 0.12, 'Enchanted Castle canvas must be deep twilight dark');
+  assert.ok(hexLuminance(SCENE_PALETTES.castle.text) > 0.80, 'Enchanted Castle text must be high contrast');
+
+  // 2. Compiled inject bundle contains FRAG_CASTLE, Fae Castle / Enchanted Castle, dark token block,
+  //    castle portal sound tuning, and passes both vm.Script and new Function syntax checks
+  const castleBundle = buildInjectBundle({
+    rootDir: ROOT_DIR,
+    config: { asciiScene: 'castle', effortLevel: 'high' },
+  });
+  assert.doesNotThrow(() => new vm.Script(castleBundle, { filename: 'atelier-bundle-castle.js' }));
+  assert.doesNotThrow(() => new Function(castleBundle), 'Compiled castle bundle must pass new Function syntax check');
+  assert.ok(castleBundle.includes('"asciiScene":"castle"'), 'Castle bundle should embed castle asciiScene');
+  assert.ok(castleBundle.includes('FRAG_CASTLE'), 'Bundle should include FRAG_CASTLE shader');
+  assert.ok(castleBundle.includes('Fae Castle'), 'Bundle should include Fae Castle settings card label');
+  assert.ok(castleBundle.includes('Enchanted Castle'), 'Bundle should include Enchanted Castle full scene label');
+  assert.match(
+    castleBundle,
+    /data-ag-scene=\\"castle\\"[^{]*\{[^}]*color-scheme:\s*dark/,
+    'Castle token block in compiled bundle should declare color-scheme: dark'
+  );
+  assert.match(
+    castleBundle,
+    /castle:\s*\[\s*1\.04\s*,\s*0\.62\s*,\s*12800\s*\]/,
+    'Bundle should include ethereal castle portal sound tuning'
+  );
+
+  // Verify sound-engine playSceneSwitch('castle') uses the castle portal tuning cleanly
+  const soundSrc = await fs.readFile(path.join(ROOT_DIR, 'src/effects/sound-engine.mjs'), 'utf8');
+  assert.match(
+    soundSrc,
+    /castle:\s*\[\s*1\.04\s*,\s*0\.62\s*,\s*12800\s*\]/,
+    'sound-engine.mjs must register castle portal tuning in SCENE_PORTAL_TUNING'
+  );
+
+  // 3. FXC anti-unroll invariant: every `for` loop in FRAG_CASTLE must use loopZero()
+  const asciiSrc = await fs.readFile(path.join(ROOT_DIR, 'src/effects/ascii-canvas.mjs'), 'utf8');
+  const castleStart = asciiSrc.indexOf('const FRAG_CASTLE = GLSL_COMMON +');
+  const postStart = asciiSrc.indexOf('const FRAG_ASCII_POST =');
+  assert.ok(castleStart > 0 && postStart > castleStart, 'Expected FRAG_CASTLE block before FRAG_ASCII_POST');
+  const castleShader = asciiSrc.slice(castleStart, postStart);
+  assert.ok(castleShader.includes('loopZero()'), 'FRAG_CASTLE must reference loopZero() to guard loops');
+  const allForLoops = [...castleShader.matchAll(/\bfor\s*\(([^)]*)\)/g)];
+  assert.ok(allForLoops.length >= 3, 'Expected multiple procedural loops in FRAG_CASTLE');
+  for (const m of allForLoops) {
+    const header = m[1];
+    const initMatch = header.match(/^\s*int\s+\w+\s*=\s*([^;]+);/);
+    assert.ok(initMatch, `Unexpected FRAG_CASTLE for-loop header: "${header}"`);
+    const initExpr = initMatch[1].trim();
+    assert.ok(
+      !/^\d+$/.test(initExpr),
+      `FRAG_CASTLE loop initializer "${initExpr}" must use a loopZero()-guarded start variable to avoid D3D11 FXC unrolling`
+    );
+    if (!initExpr.includes('loopZero()')) {
+      const varRe = new RegExp(`\\bint\\s+${initExpr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=\\s*loopZero\\(\\)`);
+      assert.ok(
+        varRe.test(castleShader),
+        `FRAG_CASTLE loop start variable "${initExpr}" must be initialized from loopZero()`
+      );
+    }
+  }
+
+  // 4. Settings popover renders 6 scene cards including 'castle', and .at-scene-grid uses a clean 3-column layout
+  const enhancerCss = await fs.readFile(path.join(ROOT_DIR, 'src/styles/enhancer.css'), 'utf8');
+  assert.match(
+    enhancerCss,
+    /\.at-scene-grid\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*1fr\)/,
+    '.at-scene-grid must use a symmetric 3-column grid layout for the 6 scene cards'
+  );
+  assert.equal(
+    enhancerCss.includes('.at-scene-card:nth-child(n+4)'),
+    false,
+    '.at-scene-grid must not retain legacy 5-card asymmetric nth-child span overrides'
+  );
+
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const makeNode = (tag) => {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      dataset: {},
+      style: { setProperty() {} },
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      tabIndex: 0,
+      width: 0,
+      height: 0,
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, force) => {
+          if (force === undefined) {
+            if (classes.has(c)) { classes.delete(c); return false; }
+            classes.add(c); return true;
+          }
+          if (force) classes.add(c); else classes.delete(c);
+          return Boolean(force);
+        },
+        contains: (c) => classes.has(c),
+      },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v || '').split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+      get className() { return [...classes].join(' '); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      appendChild(child) { this.children.push(child); return child; },
+      remove() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      dispatchClick() { for (const fn of listeners.get('click') || []) fn({ target: this }); },
+      getContext() { return null; },
+      focus() {},
+      contains(target) {
+        if (target === this) return true;
+        return this.children.some((c) => c.contains?.(target));
+      },
+    };
+    return node;
+  };
+  const walkNodes = (rootNode, predicate, out = []) => {
+    if (predicate(rootNode)) out.push(rootNode);
+    for (const c of rootNode.children || []) walkNodes(c, predicate, out);
+    return out;
+  };
+
+  try {
+    globalThis.document = {
+      hidden: false,
+      createElement: (tag) => makeNode(tag),
+      createElementNS: (_ns, tag) => makeNode(tag),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    globalThis.window = {
+      devicePixelRatio: 1,
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    };
+
+    const mountEl = makeNode('div');
+    let lastPatch = null;
+    const popoverApi = createSettingsPopover({
+      mountEl,
+      config: { asciiScene: 'castle' },
+      onConfigChange: (_cfg, patch) => { lastPatch = patch; },
+    });
+
+    const cardNodes = walkNodes(mountEl, (n) => n.classList.contains('at-scene-card'));
+    assert.equal(cardNodes.length, 6, 'Settings popover must render exactly 6 scene cards');
+    assert.deepEqual(
+      cardNodes.map((n) => n.dataset.scene),
+      ['underwater', 'beach', 'milkyway', 'dragon', 'kyoto', 'castle'],
+      'Settings popover scene cards must match the 6 renderable scenes in order'
+    );
+    const castleCard = cardNodes.find((n) => n.dataset.scene === 'castle');
+    assert.ok(castleCard, 'Expected Fae Castle scene card');
+    assert.equal(castleCard.classList.contains('is-active'), true, 'Castle card should be active when asciiScene is castle');
+    assert.equal(castleCard.getAttribute('aria-pressed'), 'true');
+    const castleLabel = walkNodes(castleCard, (n) => n.classList.contains('at-scene-card-label'))[0];
+    assert.equal(castleLabel?.textContent, 'Fae Castle');
+    const activeName = walkNodes(mountEl, (n) => n.classList.contains('at-scene-active-name'))[0];
+    assert.equal(activeName?.textContent, 'Enchanted Castle');
+
+    // Clicking castle card emits asciiScene: 'castle'
+    castleCard.dispatchClick();
+    assert.deepEqual(lastPatch, { asciiScene: 'castle' });
+    popoverApi.destroy();
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
   }
 });
 

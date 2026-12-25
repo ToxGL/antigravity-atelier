@@ -1,6 +1,6 @@
 /** Antigravity Atelier — Configuration Schema (browser-safe pure ESM, zero Node built-ins). */
 
-export const VALID_ASCII_SCENES = Object.freeze(['off', 'underwater', 'beach', 'milkyway', 'dragon', 'kyoto']);
+export const VALID_ASCII_SCENES = Object.freeze(['off', 'underwater', 'beach', 'milkyway', 'dragon', 'kyoto', 'castle']);
 export const VALID_SCENES = VALID_ASCII_SCENES;
 export const VALID_EFFORT_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh']);
 export const VALID_SOUND_PROFILES = Object.freeze(['focused', 'full']);

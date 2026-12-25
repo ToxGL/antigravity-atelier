@@ -8,7 +8,7 @@
     (function bootstrapWorkbenchAttrs() {
       var p = new URLSearchParams(window.location.search), r = document.documentElement;
       var s = p.get('scene'), e = p.get('effort'), rm = p.get('reducedMotion');
-      if (/^(off|underwater|beach|milkyway|dragon|kyoto)$/.test(s || '')) r.setAttribute('data-ag-scene', s);
+      if (/^(off|underwater|beach|milkyway|dragon|kyoto|castle)$/.test(s || '')) r.setAttribute('data-ag-scene', s);
       r.setAttribute('data-ag-effort', /^(low|medium|high|xhigh)$/.test(e || '') ? e : 'high');
       if (rm === '1' || rm === 'true') r.setAttribute('data-ag-reduced-motion', '1');
     })();
@@ -805,6 +805,8 @@ configFlushTimer = setTimeout(() => flushPendingConfigUpdate(), 120);`,
       });
       settingsPopover = createSettingsPopover({
         mountEl: ui.settingsMount, config: state.config, sound: soundEngine, version: state.version,
+        onOpen: () => { if (!state.zenHidden) asciiEngine?.prewarm?.(); },
+        onSceneHover: (sceneId) => { if (!state.zenHidden) asciiEngine?.prewarmScene?.(sceneId); },
         onConfigChange: (_next, patch) => applyPatch(patch),
         onUninstall: () => { void handleDemoUninstall(); },
       });

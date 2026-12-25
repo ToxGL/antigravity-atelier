@@ -15,6 +15,7 @@ const SCENE_CARDS = Object.freeze([
   { id: 'milkyway', label: 'Milky Way', fullLabel: 'Milky Way' },
   { id: 'dragon', label: 'Jade Dragon', fullLabel: 'Jade Dragon' },
   { id: 'kyoto', label: 'Kyoto Rain', fullLabel: 'Kyoto Rain' },
+  { id: 'castle', label: 'Fae Castle', fullLabel: 'Enchanted Castle' },
 ]);
 
 const SOUND_MODES = Object.freeze([
@@ -72,6 +73,46 @@ const KYOTO_RAIN_STREAKS = Object.freeze([
   [188, 0.72, 15, 0.98, 0.48], [206, 0.18, 20, 1.28, 0.52], [26, 0.62, 13, 0.88, 0.34],
   [64, 0.44, 17, 1.18, 0.50], [104, 0.78, 13, 0.90, 0.34], [142, 0.22, 19, 1.22, 0.48],
   [178, 0.58, 16, 1.08, 0.54],
+]);
+const CASTLE_DISTANT_PINES = Object.freeze([
+  [44, 62, 10, 2.6, '#395751', '#4C6E66'], [52, 61, 11, 2.8, '#36544F', '#4A6B63'],
+  [60, 65, 11, 2.8, '#33504B', '#476860'], [68, 72, 12, 3.0, '#2F4D47', '#42635B'],
+  [76, 78, 12, 3.0, '#2B4943', '#3E6058'], [85, 84, 12, 3.1, '#2B4843', '#3F6058'],
+  [97, 94, 13, 3.4, '#294742', '#3E6058'], [107, 94, 16, 4.0, '#24413B', '#385950'],
+  [115, 92, 14, 3.5, '#25423B', '#38594E'],
+  [184, 60, 11, 2.8, '#39555B', '#4D6C72'], [194, 54, 12, 3.0, '#365258', '#4A686E'],
+]);
+const CASTLE_FRAME_PINES = Object.freeze([
+  [7, 95, 44, 10.5, '#132824', '#244438'], [21, 97, 57, 13.5, '#102420', '#234436'],
+  [34, 96, 36, 8.8, '#17302A', '#2B503F'], [60, 101, 29, 6.8, '#1A362E', '#2F5744'],
+  [199, 89, 38, 8.6, '#17322D', '#2A4E43'], [209, 91, 45, 9.8, '#132B26', '#24453B'],
+  [219, 93, 36, 8.5, '#102420', '#1E3C32'],
+]);
+const CASTLE_WINDOWS = Object.freeze([
+  [139.5, 45.5, 3.5, 6.2, 11.0, 0.4], [137.4, 57.5, 1.3, 2.4, 4.2, 1.7],
+  [139.6, 57.5, 1.3, 2.4, 4.2, 2.9], [141.8, 57.5, 1.3, 2.4, 4.2, 4.1],
+  [136.6, 67.8, 1.8, 3.6, 7.2, 0.9], [139.3, 68.0, 2.0, 3.8, 8.0, 2.2],
+  [141.9, 68.2, 1.6, 3.3, 6.6, 3.5], [150.4, 25.5, 1.5, 2.6, 6.2, 1.2],
+  [149.4, 34.5, 1.1, 2.2, 4.4, 5.1], [157.4, 48.2, 1.3, 2.4, 5.0, 0.6],
+  [159.8, 48.0, 1.5, 2.6, 5.6, 2.5], [162.2, 48.4, 1.3, 2.4, 4.8, 4.4],
+  [162.2, 62.8, 3.5, 4.8, 10.5, 1.8], [125.6, 54.0, 1.2, 2.2, 4.8, 3.1],
+  [151.6, 64.5, 1.1, 2.2, 4.4, 4.8],
+]);
+const CASTLE_BRIDGE_LANTERNS = Object.freeze([
+  [170.5, 63.6, 0.5], [177.8, 63.3, 2.3], [184.4, 63.5, 4.1],
+]);
+const CASTLE_WATERFALL_STREAMS = Object.freeze([
+  [152.2, 150.8, 1.25, 1.35, 0.08, 0.78], [154.6, 153.5, 1.55, 1.55, 0.42, 0.88],
+  [157.0, 156.4, 1.35, 1.42, 0.75, 0.82], [159.4, 159.6, 1.10, 1.28, 0.24, 0.70],
+  [161.2, 161.6, 0.90, 1.48, 0.61, 0.64],
+]);
+const CASTLE_FIREFLIES = Object.freeze([
+  [15, 114, 3.2, 2.4, 0.62, 0.88, 1.35, 0.3], [29, 104, 3.8, 2.0, 0.54, 0.76, 1.15, 1.8],
+  [42, 111, 2.8, 2.2, 0.72, 0.95, 1.00, 3.2], [57, 118, 3.4, 1.8, 0.58, 0.84, 1.05, 4.7],
+  [68, 114, 2.6, 1.6, 0.66, 0.78, 0.90, 2.4], [102, 113, 3.0, 1.4, 0.48, 0.72, 0.85, 5.1],
+  [174, 119, 3.2, 1.8, 0.60, 0.86, 1.15, 1.1], [188, 107, 3.6, 2.2, 0.56, 0.82, 1.05, 3.9],
+  [200, 103, 3.0, 2.4, 0.64, 0.90, 1.20, 0.7], [211, 113, 2.8, 2.0, 0.52, 0.74, 1.40, 2.6],
+  [195, 121, 2.4, 1.6, 0.68, 0.88, 0.95, 5.6],
 ]);
 
 const DRAGON_SAMPLES = 84;
@@ -144,9 +185,11 @@ function fillCircle(ctx, x, y, r, style) {
 
 function fillEllipses(ctx, items, style) {
   ctx.fillStyle = style;
-  ctx.beginPath();
-  for (const [cx, cy, rx, ry, rot = 0] of items) ctx.ellipse(cx, cy, rx, ry, rot, 0, TAU);
-  ctx.fill();
+  for (const [cx, cy, rx, ry, rot = 0] of items) {
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, rot, 0, TAU);
+    ctx.fill();
+  }
 }
 
 function fillPoly(ctx, pts, style) {
@@ -1216,11 +1259,467 @@ function drawKyotoDynamic(ctx, w, h, t) {
   }
 }
 
+/* ---------- Scene 6: Enchanted Castle ---------- */
+
+function drawCastlePine(ctx, x, baseY, ph, hw, fill, lit) {
+  const tipY = baseY - ph;
+  const dir = x < 50 ? 1 : -1;
+  fillPoly(ctx, [
+    [x, tipY],
+    [x + hw * 0.34, tipY + ph * 0.24], [x + hw * 0.18, tipY + ph * 0.22],
+    [x + hw * 0.62, tipY + ph * 0.50], [x + hw * 0.34, tipY + ph * 0.47],
+    [x + hw * 0.86, tipY + ph * 0.76], [x + hw * 0.48, tipY + ph * 0.73],
+    [x + hw, baseY], [x - hw, baseY],
+    [x - hw * 0.48, tipY + ph * 0.73], [x - hw * 0.86, tipY + ph * 0.76],
+    [x - hw * 0.34, tipY + ph * 0.47], [x - hw * 0.62, tipY + ph * 0.50],
+    [x - hw * 0.18, tipY + ph * 0.22], [x - hw * 0.34, tipY + ph * 0.24],
+  ], fill);
+  if (lit) {
+    strokePolylines(ctx, [
+      [[x, tipY + 0.5], [x + dir * hw * 0.30, tipY + ph * 0.23]],
+      [[x + dir * hw * 0.16, tipY + ph * 0.25], [x + dir * hw * 0.56, tipY + ph * 0.49]],
+      [[x + dir * hw * 0.32, tipY + ph * 0.50], [x + dir * hw * 0.80, tipY + ph * 0.75]],
+    ], lit, 0.75, 'round');
+  }
+}
+
+function drawCastleSpire(ctx, cx, eaveY, tipY, hw, finialH = 2.6) {
+  fillShape(ctx, linGrad(ctx, cx - hw, eaveY, cx + hw, eaveY, [
+    [0, '#5A6E90'], [0.44, '#415170'], [1, '#26324A'],
+  ]), [
+    ['M', cx, tipY],
+    ['Q', cx + hw * 0.55, eaveY - (eaveY - tipY) * 0.22, cx + hw * 1.12, eaveY],
+    ['Q', cx, eaveY + 1.0, cx - hw * 1.12, eaveY],
+    ['Q', cx - hw * 0.55, eaveY - (eaveY - tipY) * 0.22, cx, tipY],
+  ]);
+  strokePolylines(ctx, [
+    [[cx, tipY], [cx, tipY - finialH]],
+    [[cx, tipY + 0.5], [cx - hw * 0.92, eaveY - 0.3]],
+  ], 'rgba(186, 198, 224, 0.44)', 0.6, 'round');
+}
+
+function drawCastleStoneTower(ctx, cx, topY, botY, hw, battlements = false) {
+  fillRectGrad(ctx, cx - hw, topY, hw * 2, botY - topY, [
+    [0, '#ABA3AC'], [0.44, '#7D7988'], [1, '#474657'],
+  ], cx - hw, topY, cx + hw, topY);
+  fillRectGrad(ctx, cx - hw - 0.8, topY - 1.4, (hw + 0.8) * 2, 2.0, [
+    [0, '#BEB6BE'], [0.50, '#8A8594'], [1, '#525062'],
+  ], cx - hw - 0.8, topY, cx + hw + 0.8, topY);
+  if (battlements) {
+    const count = Math.max(3, Math.round(hw * 1.15));
+    const bw = ((hw + 0.8) * 2) / (count * 2 - 1);
+    ctx.fillStyle = '#9B94A0';
+    for (let i = 0; i < count; i += 1) {
+      ctx.fillRect(cx - hw - 0.8 + i * bw * 2, topY - 3.1, bw, 1.9);
+    }
+  }
+}
+
+function drawCastleGothicWindow(ctx, x, y, ww, wh, coreColor) {
+  const hw = ww * 0.5;
+  const hh = wh * 0.5;
+  fillShape(ctx, coreColor, [
+    ['M', x, y - hh],
+    ['Q', x + hw * 1.05, y - hh * 0.35, x + hw, y + hh],
+    ['L', x - hw, y + hh],
+    ['Q', x - hw * 1.05, y - hh * 0.35, x, y - hh],
+  ]);
+}
+
+function drawCastleStatic(ctx, w, h) {
+  const lakeY = h * 0.715;
+
+  // Dreamy twilight sky: periwinkle-indigo -> dusty lavender -> peach-rose horizon
+  fillRectGrad(ctx, 0, 0, w, lakeY + 4, [
+    [0, '#333E68'], [0.28, '#56608E'], [0.52, '#8F85AA'], [0.74, '#D1A3A7'], [0.90, '#EFC6B6'], [1, '#F6D9C2'],
+  ], 0, 0, 0, lakeY);
+  fillRectRad(ctx, w * 0.40, h * 0.48, 4, 86, [
+    [0, 'rgba(255, 224, 198, 0.50)'], [0.46, 'rgba(238, 186, 178, 0.22)'], [1, 'rgba(140, 128, 168, 0)'],
+  ], 0, h * 0.12, w, h * 0.62);
+
+  // Soft twilight clouds veiled across the sky
+  for (const c of [
+    [22, 27, 28, 10, 170, 158, 190, 0.48], [32, 34, 24, 8, 228, 204, 212, 0.34],
+    [79, 22, 22, 6, 186, 172, 202, 0.36], [116, 36, 30, 8, 224, 194, 204, 0.34],
+    [186, 32, 28, 9, 160, 152, 188, 0.38], [104, 52, 36, 9, 244, 212, 202, 0.34],
+  ]) drawSoftCloudPuff(ctx, ...c);
+
+  // Upper-left luminous crescent moon with pearly halo and veiled lower clouds
+  const mx = w * 0.222;
+  const my = h * 0.205;
+  fillCircle(ctx, mx, my, 35, radGrad(ctx, mx, my, 4, 35, [
+    [0, 'rgba(255, 250, 236, 0.46)'], [0.44, 'rgba(234, 224, 248, 0.18)'], [1, 'rgba(140, 136, 188, 0)'],
+  ]));
+  fillCircle(ctx, mx, my, 12.0, 'rgba(144, 144, 182, 0.20)');
+  ctx.save();
+  ctx.translate(mx, my);
+  ctx.rotate(-0.68);
+  const rOut = 12.2;
+  const rIn = 11.5;
+  const dOff = 4.5;
+  const ix = (rOut * rOut - rIn * rIn + dOff * dOff) / (2 * dOff);
+  const iy = Math.sqrt(Math.max(0, rOut * rOut - ix * ix));
+  ctx.fillStyle = radGrad(ctx, -6, 1, 1.5, 14, [
+    [0, '#FFFDF6'], [0.68, '#F8F0E0'], [1, '#E4DCF0'],
+  ]);
+  ctx.beginPath();
+  ctx.arc(0, 0, rOut, -Math.atan2(iy, ix), Math.atan2(iy, ix), true);
+  ctx.arc(dOff, 0, rIn, Math.atan2(iy, ix - dOff), -Math.atan2(iy, ix - dOff), false);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  drawSoftCloudPuff(ctx, mx + 2, my + 7.2, 14, 4.4, 224, 208, 224, 0.56);
+  drawSoftCloudPuff(ctx, mx - 7, my + 8.6, 12, 3.8, 244, 228, 224, 0.42);
+
+  // Distant misty mountain range in center gap + right distant forest ridge
+  fillShape(ctx, linGrad(ctx, 0, h * 0.43, 0, h * 0.72, [
+    [0, '#968AA8'], [0.52, '#BAACB9'], [1, 'rgba(210, 200, 212, 0.35)'],
+  ]), [
+    ['M', 60, 96], ['Q', 78, 66, 90, 62], ['Q', 100, 66, 108, 72],
+    ['Q', 118, 65, 128, 70], ['L', 140, 82], ['L', 140, 98], ['L', 60, 98],
+  ]);
+  fillShape(ctx, linGrad(ctx, 165, 40, 165, 96, [[0, '#536E75'], [0.60, '#3B585B'], [1, '#2D4849']]), [
+    ['M', 162, 96], ['L', 168, 66], ['Q', 186, 52, 202, 43], ['Q', 214, 38, w, 36], ['L', w, 96],
+  ]);
+
+  // Layered left forested hills
+  fillShape(ctx, linGrad(ctx, 0, 46, 0, 98, [[0, '#446159'], [0.52, '#2B4941'], [1, '#1F3A33']]), [
+    ['M', 0, 98], ['L', 0, 48], ['Q', 20, 52, 40, 58], ['Q', 56, 54, 68, 62],
+    ['Q', 88, 76, 114, 88], ['L', 118, 98],
+  ]);
+  fillShape(ctx, linGrad(ctx, 0, 60, 0, 104, [[0, '#2C4D3F'], [0.58, '#1B362E'], [1, '#142B24']]), [
+    ['M', 0, 104], ['L', 0, 62], ['Q', 34, 64, 58, 78], ['Q', 78, 90, 98, 100], ['L', 0, 104],
+  ]);
+  for (const p of CASTLE_DISTANT_PINES) drawCastlePine(ctx, ...p);
+  drawSoftCloudPuff(ctx, 92, 88, 34, 11, 202, 218, 228, 0.44);
+  drawSoftCloudPuff(ctx, 118, 92, 28, 10, 198, 214, 224, 0.36);
+
+  // Tranquil twilight mirror lake with reflected sky and castle silhouette
+  fillRectGrad(ctx, 0, lakeY, w, h - lakeY, [
+    [0, '#8596AB'], [0.22, '#A7A0B6'], [0.46, '#CFAAB2'], [0.74, '#64728D'], [1, '#314656'],
+  ]);
+  drawScaledGlow(ctx, w * 0.43, h * 0.85, 42, 16, [
+    [0, 'rgba(246, 208, 198, 0.42)'], [0.55, 'rgba(214, 180, 196, 0.18)'], [1, 'rgba(98, 110, 138, 0)'],
+  ]);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, lakeY, w, h - lakeY);
+  ctx.clip();
+  // Reflected dark treeline edges and inverted fairytale castle spires
+  fillEllipses(ctx, [
+    [46, 110, 34, 10, 0], [186, 110, 34, 10, 0],
+  ], 'rgba(26, 48, 46, 0.40)');
+  fillPoly(ctx, [
+    [118, 104], [125, 126], [131, 117], [139, 135], [145, 124], [150, 139],
+    [155, 123], [161, 133], [168, 117], [174, 104],
+  ], 'rgba(52, 60, 82, 0.36)');
+  fillPoly(ctx, [
+    [147, 107], [150, 139], [153, 107],
+  ], 'rgba(44, 54, 78, 0.24)');
+  drawScaledGlow(ctx, 141, 126, 17, 11, [
+    [0, 'rgba(248, 194, 108, 0.28)'], [0.60, 'rgba(222, 152, 86, 0.12)'], [1, 'rgba(72, 78, 98, 0)'],
+  ]);
+  strokePolylines(ctx, [
+    [[74, 106], [116, 106]], [[68, 112], [124, 112]], [[82, 119], [134, 119]],
+    [[76, 127], [130, 127]], [[136, 115], [168, 115]], [[128, 124], [164, 124]],
+  ], 'rgba(238, 224, 232, 0.17)', 0.7);
+  ctx.restore();
+
+  // Craggy mossy castle cliff & ravine backdrop
+  fillPoly(ctx, [
+    [111, 105], [118, 86], [123, 73], [156, 70], [178, 72], [190, 82],
+    [186, 104], [146, 106], [126, 107],
+  ], linGrad(ctx, 114, 72, 178, 106, [[0, '#8A7A70'], [0.42, '#6A5D58'], [0.76, '#403E46'], [1, '#262C34']]));
+  // Crag facets and shadow crevices
+  fillPoly(ctx, [[118, 86], [126, 75], [134, 77], [130, 97], [121, 102]], 'rgba(166, 146, 132, 0.26)');
+  fillPoly(ctx, [[136, 75], [154, 74], [158, 90], [141, 95]], 'rgba(34, 34, 42, 0.34)');
+  strokePolylines(ctx, [
+    [[126, 76], [122, 98]], [[135, 76], [132, 96]], [[146, 76], [144, 92]],
+  ], 'rgba(28, 26, 34, 0.44)', 0.8);
+  // Moss cushions crowning the cliff ledges
+  fillEllipses(ctx, [
+    [125, 75, 8, 2.5, -0.15], [140, 75, 11, 2.8, 0.05], [155, 75, 8, 2.4, 0.12],
+    [122, 92, 6, 2.2, -0.20], [135, 96, 8, 2.6, 0.10],
+  ], '#3C643C');
+
+  // 3-arch stone viaduct bridge stretching right + ravine mist
+  fillRectGrad(ctx, 163, 68, 27, 22, [
+    [0, '#222A38'], [0.65, '#344752'], [1, 'rgba(176, 198, 210, 0.45)'],
+  ]);
+  fillRectGrad(ctx, 162, 65.5, 29, 4.8, [[0, '#ACA4AC'], [0.45, '#7B7686'], [1, '#525060']]);
+  for (let a = 0; a < 3; a += 1) {
+    const ax = 167.2 + a * 8.2;
+    fillShape(ctx, '#202836', [
+      ['M', ax - 3.0, 90], ['L', ax - 3.0, 74.5],
+      ['Q', ax - 3.0, 69.8, ax, 69.8], ['Q', ax + 3.0, 69.8, ax + 3.0, 74.5],
+      ['L', ax + 3.0, 90],
+    ]);
+    strokeCurves(ctx, [[ax - 3.0, 74.5, ax - 3.0, 69.8, ax, 69.8], [ax, 69.8, ax + 3.0, 69.8, ax + 3.0, 74.5]], 'rgba(174, 166, 176, 0.50)', 0.7);
+  }
+  for (let p = 0; p < 4; p += 1) {
+    const px = 163.2 + p * 8.2;
+    fillRectGrad(ctx, px - 1.1, 69.2, 2.2, 21, [[0, '#8E8896'], [0.6, '#5D5B6B'], [1, '#3B3D4B']], px - 1.1, 70, px + 1.1, 70);
+  }
+  drawSoftCloudPuff(ctx, 174, 88, 16, 4.5, 188, 206, 218, 0.42);
+  // Bridge lantern posts
+  strokePolylines(ctx, CASTLE_BRIDGE_LANTERNS.map(([lx, ly]) => [[lx, ly + 0.3], [lx, 66.0]]), '#2A2A36', 0.65);
+
+  // Right battlemented round watchtower anchoring the bridge
+  drawCastleStoneTower(ctx, 188.8, 59.0, 82, 3.6, true);
+  // Rear-right spire tower behind viaduct
+  drawCastleStoneTower(ctx, 172.0, 48.0, 66, 2.5, false);
+  drawCastleSpire(ctx, 172.0, 47.4, 37.5, 3.0, 2.0);
+  strokeCurves(ctx, [[164.5, 53.5, 168.2, 51.4, 171.2, 53.5]], '#7E7A8A', 1.15);
+
+  // Rear slender pencil spire + right gabled wing + gatehouse
+  drawCastleStoneTower(ctx, 160.2, 34.0, 45, 1.3, false);
+  drawCastleSpire(ctx, 160.2, 33.4, 22.0, 1.7, 2.2);
+  fillRectGrad(ctx, 154.5, 43.0, 11.2, 24.0, [
+    [0, '#9E96A0'], [0.50, '#726E7E'], [1, '#484758'],
+  ], 154.5, 44, 165.7, 44);
+  fillPoly(ctx, [[153.6, 44.0], [160.2, 36.2], [166.6, 44.0]], linGrad(ctx, 154, 36, 166, 44, [[0, '#556786'], [1, '#2D3A54']]));
+  fillRectGrad(ctx, 157.5, 56.5, 9.2, 10.5, [[0, '#8D8692'], [1, '#4C4B5C']], 157.5, 57, 166.7, 57);
+  // Gatehouse glowing arch surround
+  drawCastleGothicWindow(ctx, 162.2, 62.8, 4.3, 5.6, '#282532');
+
+  // Main central tall keep tower & tallest fairytale spire
+  drawCastleStoneTower(ctx, 149.8, 25.0, 58, 3.4, false);
+  fillRectGrad(ctx, 145.6, 22.8, 8.4, 4.6, [[0, '#B5ADB5'], [0.45, '#827E8E'], [1, '#4E4C5E']], 145.6, 23, 154.0, 23);
+  drawCastleSpire(ctx, 149.8, 22.8, 9.5, 4.4, 3.0);
+  drawCastleSpire(ctx, 146.3, 23.0, 17.5, 1.4, 1.2);
+  drawCastleSpire(ctx, 153.1, 23.2, 18.0, 1.3, 1.1);
+
+  // Left gabled Gothic chapel hall & flanking pinnacles
+  fillRectGrad(ctx, 134.8, 41.5, 9.8, 33.5, [
+    [0, '#B2AAB2'], [0.48, '#837E8E'], [1, '#4F4E60'],
+  ], 134.8, 42, 144.6, 42);
+  fillPoly(ctx, [[133.6, 42.6], [139.6, 31.8], [145.6, 42.6]], linGrad(ctx, 134, 32, 145, 43, [[0, '#5B6E8E'], [0.55, '#3E4F6D'], [1, '#26324B']]));
+  fillPoly(ctx, [[135.4, 42.6], [139.6, 34.0], [143.8, 42.6]], '#9B949E');
+  drawCastleStoneTower(ctx, 134.1, 41.0, 53, 1.4, false);
+  drawCastleSpire(ctx, 134.1, 40.5, 33.8, 1.7, 1.6);
+  drawCastleStoneTower(ctx, 145.0, 41.5, 53, 1.4, false);
+  drawCastleSpire(ctx, 145.0, 41.0, 34.6, 1.7, 1.6);
+  // Stone balcony rail below chapel rose/lancet window
+  fillRectGrad(ctx, 133.4, 63.0, 11.6, 1.8, [[0, '#BDB5BD'], [1, '#6C6878']], 133.4, 63, 145.0, 63);
+
+  // Far-left cylindrical watchtower & connecting stone arch
+  strokeCurves(ctx, [[128.4, 59.5, 131.6, 56.4, 134.8, 59.5]], '#8F8996', 1.45);
+  drawCastleStoneTower(ctx, 125.6, 48.8, 75, 3.1, false);
+  drawCastleSpire(ctx, 125.6, 48.0, 37.5, 3.6, 2.2);
+
+  // Foreground curtain wall & battlemented round turret
+  fillRectGrad(ctx, 143.0, 61.0, 15.0, 14.5, [[0, '#9E96A0'], [0.55, '#726E7E'], [1, '#4C4B5C']], 143, 61, 158, 61);
+  drawCastleStoneTower(ctx, 151.6, 57.8, 76, 3.2, true);
+
+  // Warm Gothic windows (static frame + warm amber base; dynamic layer adds candlelight flicker)
+  for (const [wx, wy, ww, wh] of CASTLE_WINDOWS) {
+    drawCastleGothicWindow(ctx, wx, wy, ww + 0.6, wh + 0.6, 'rgba(34, 30, 40, 0.72)');
+    drawCastleGothicWindow(ctx, wx, wy, ww, wh, '#F4B452');
+  }
+  strokePolylines(ctx, [[[139.5, 42.5], [139.5, 48.6]], [[137.8, 45.8], [141.2, 45.8]]], 'rgba(42, 34, 42, 0.48)', 0.5);
+
+  // Creeping emerald ivy vines along castle masonry & cliff top
+  fillEllipses(ctx, [
+    [124, 71, 3.4, 4.5, 0.2], [132, 73, 4.0, 3.0, -0.1], [147, 66, 3.0, 5.2, 0.15],
+    [154, 71, 3.6, 4.4, -0.2], [160, 69, 2.8, 3.2, 0.1], [190, 72, 3.0, 4.2, -0.15],
+  ], '#365B3A');
+
+  // Waterfall rocky ledge & calm water chute base
+  fillPoly(ctx, [
+    [136, 106], [140, 91], [151, 89], [150, 107],
+  ], linGrad(ctx, 136, 89, 151, 107, [[0, '#4E4B4C'], [0.55, '#34363A'], [1, '#20262A']]));
+  fillPoly(ctx, [
+    [161, 89], [178, 86], [200, 92], [w, 96], [w, 108], [161, 107],
+  ], linGrad(ctx, 161, 86, 200, 107, [[0, '#4C4A4B'], [0.50, '#2B3435'], [1, '#182A24']]));
+  fillEllipses(ctx, [
+    [144, 91, 6.5, 2.2, -0.15], [170, 88, 8.0, 2.6, -0.10], [182, 92, 9.5, 2.8, 0.14],
+  ], '#3B603C');
+  drawSoftCloudPuff(ctx, 174, 87, 17, 5.2, 188, 206, 218, 0.44);
+  fillShape(ctx, linGrad(ctx, 155, 89, 155, 108, [
+    [0, 'rgba(182, 206, 222, 0.82)'], [0.60, 'rgba(146, 178, 202, 0.76)'], [1, 'rgba(218, 236, 246, 0.90)'],
+  ]), [
+    ['M', 151.2, 90.5], ['Q', 156.5, 88.8, 161.8, 90.6], ['Q', 162.4, 99.0, 161.4, 107.6],
+    ['L', 149.4, 107.6], ['Q', 150.2, 99.0, 151.2, 90.5],
+  ]);
+  drawSoftCloudPuff(ctx, 155, 107.5, 12, 3.6, 214, 232, 244, 0.56);
+
+  // Framing dark emerald forest pines & leafy trees (left & right)
+  for (const p of CASTLE_FRAME_PINES) drawCastlePine(ctx, ...p);
+  // Subtle dark tree trunks under lakeside leafy trees
+  strokePolylines(ctx, [
+    [[41, 96], [41, 106]], [[71, 98], [71, 106]], [[113, 98], [113, 105]], [[205, 96], [205, 107]],
+  ], '#1A2420', 1.4, 'round');
+  fillEllipses(ctx, [
+    [11, 90, 13, 9.5, 0], [22, 95, 12, 8.5, 0], [38, 90, 9.5, 8.2, 0], [45, 94, 9.0, 7.2, 0],
+    [71, 95, 7.6, 6.2, 0], [113, 95, 6.5, 5.0, 0], [203, 90, 11, 8.2, 0], [214, 96, 12, 9.0, 0], [218, 105, 13, 9.0, 0],
+  ], '#1C3B2F');
+  fillEllipses(ctx, [
+    [13, 86, 8.5, 5.8, -0.1], [24, 91, 7.5, 5.2, 0.1], [39, 86, 6.8, 5.2, 0.1], [46, 90, 6.0, 4.4, -0.1],
+    [72, 92, 5.2, 4.0, 0], [201, 86, 7.8, 5.2, 0.1], [212, 91, 7.2, 4.8, -0.1],
+  ], '#325A42');
+
+  // Atmospheric overhanging leafy bough in upper-right corner (airy dappled clusters, spires clear)
+  strokeCurves(ctx, [
+    [w + 2, 39, 208, 25, 187, 13], [206, 25, 195, 15, 174, 7], [214, 33, 204, 28, 192, 23],
+    [194, 16, 186, 20, 178, 17],
+  ], '#1C1B1E', 1.9, 'round');
+  fillEllipses(ctx, [
+    [168, 6, 6.2, 3.2, -0.20], [178, 5, 7.5, 3.8, 0.10], [176, 11, 6.5, 3.2, -0.15],
+    [188, 9, 8.2, 4.2, 0.14], [184, 16, 6.0, 3.0, -0.10], [198, 14, 8.5, 4.6, 0.22],
+    [206, 8, 9.0, 5.0, -0.12], [214, 16, 9.5, 5.4, 0.18], [219, 6, 10.5, 5.8, -0.08],
+    [206, 24, 7.5, 3.8, 0.24], [218, 28, 9.5, 4.8, 0.16], [194, 23, 6.0, 2.8, 0.08],
+  ], '#1A3024');
+  fillEllipses(ctx, [
+    [167, 5, 4.0, 2.0, -0.20], [177, 4, 5.0, 2.4, 0.10], [187, 7.5, 5.6, 2.6, 0.14],
+    [196, 12.5, 5.8, 2.8, 0.22], [205, 6.5, 6.2, 3.0, -0.12], [213, 14, 6.2, 3.2, 0.18],
+    [204, 22, 4.6, 2.2, 0.24], [183, 14.5, 3.8, 1.8, -0.10],
+  ], '#3C5E3E');
+
+  // Foreground mossy banks, sculpted boulders, ferns & wildflower specks
+  fillShape(ctx, linGrad(ctx, 0, 102, 0, h, [[0, '#224234'], [0.45, '#152B23'], [1, '#0C1A16']]), [
+    ['M', 0, h], ['L', 0, 100], ['Q', 34, 104, 62, 110], ['Q', 48, 116, 66, 125], ['Q', 82, 132, 92, h],
+  ]);
+  fillShape(ctx, linGrad(ctx, 0, 104, 0, h, [[0, '#214032'], [0.48, '#132720'], [1, '#0B1814']]), [
+    ['M', w, h], ['L', w, 104], ['Q', 194, 107, 174, 115], ['Q', 186, 122, 164, 132], ['L', 154, h],
+  ]);
+  // Sculpted mossy foreground boulders
+  fillShape(ctx, linGrad(ctx, 18, 116, 48, 136, [[0, '#5A5C60'], [0.50, '#3C3F44'], [1, '#23282C']]), [
+    ['M', 16, 134], ['Q', 18, 118, 33, 116], ['Q', 46, 116, 52, 127], ['Q', 50, 136, 32, 136],
+  ]);
+  fillShape(ctx, linGrad(ctx, 20, 115, 44, 125, [[0, '#628A4A'], [1, '#375A36']]), [
+    ['M', 21, 123], ['Q', 24, 115, 35, 115], ['Q', 44, 116, 47, 122], ['Q', 35, 126, 21, 123],
+  ]);
+  fillShape(ctx, linGrad(ctx, 178, 116, 214, 136, [[0, '#585A5F'], [0.52, '#3A3E43'], [1, '#20262A']]), [
+    ['M', 178, 129], ['Q', 184, 116, 198, 115], ['Q', 212, 117, 215, 132], ['Q', 198, 137, 178, 129],
+  ]);
+  fillShape(ctx, linGrad(ctx, 184, 115, 208, 124, [[0, '#608848'], [1, '#345834']]), [
+    ['M', 183, 122], ['Q', 188, 114, 199, 114], ['Q', 209, 116, 211, 123], ['Q', 196, 126, 183, 122],
+  ]);
+  // Delicate fern fronds arching over the pond corners
+  strokeCurves(ctx, [
+    [68, h, 72, 129, 78, 122], [75, h, 83, 131, 92, 128], [62, h, 60, 128, 52, 122],
+    [168, h, 165, 130, 158, 122], [176, h, 174, 128, 168, 120], [184, h, 188, 130, 196, 124],
+    [16, h, 12, 129, 6, 122], [24, h, 28, 131, 34, 126],
+  ], '#2F593D', 1.3, 'round');
+  strokeCurves(ctx, [
+    [70, h, 74, 130, 80, 124], [169, h, 166, 131, 160, 124], [175, h, 173, 129, 168, 122],
+  ], '#52824E', 0.72, 'round');
+  // Subtle wildflower specks nestled in foreground grass
+  for (const [fx, fy, col] of [
+    [54, 134, '#E8D88A'], [59, 131, '#DFC478'], [64, 135, '#E8D88A'], [182, 134, '#E4D084'], [205, 133, '#D8B6C4'],
+  ]) fillCircle(ctx, fx, fy, 0.85, col);
+
+  drawSubtleAsciiVeil(ctx, w, h, 0.032);
+}
+
+function drawCastleDynamic(ctx, w, h, t) {
+  const mx = w * 0.222;
+  const my = h * 0.205;
+
+  // Gentle shimmering diagonal moonbeams / god-rays drifting from the crescent moon
+  for (let i = 0; i < 3; i += 1) {
+    const drift = Math.sin(t * 0.42 + i * 1.45) * 3.8;
+    const pulse = 0.82 + 0.18 * Math.sin(t * 0.65 + i * 1.9);
+    const x0 = mx + 2 + i * 4.5 + drift * 0.25;
+    const y0 = my + 3 + i * 2.5;
+    const x1 = x0 + 42 + i * 14 + drift;
+    const y1 = y0 + 54 + i * 6;
+    const wTop = 4.5 + i * 1.4;
+    const wBot = 16 + i * 4.2;
+    const aPeak = (i === 1 ? 0.13 : 0.085) * pulse;
+    fillPoly(ctx, [
+      [x0 - wTop * 0.5, y0], [x0 + wTop * 0.5, y0 - 2.0],
+      [x1 + wBot * 0.5, y1 - 4.0], [x1 - wBot * 0.5, y1],
+    ], linGrad(ctx, x0, y0, x1, y1, [
+      [0, `rgba(255, 248, 228, ${aPeak.toFixed(3)})`],
+      [0.52, `rgba(236, 224, 246, ${(aPeak * 0.48).toFixed(3)})`],
+      [1, 'rgba(202, 198, 232, 0)'],
+    ]));
+  }
+
+  // Soft drifting translucent mist ribbons along the forest valley and left shoreline
+  const mistDrift = Math.sin(t * 0.34) * 5.2;
+  drawSoftCloudPuff(ctx, 94 + mistDrift, 91, 30, 8.2, 206, 222, 232, 0.28);
+  drawSoftCloudPuff(ctx, 126 - mistDrift * 0.75, 95, 26, 7.2, 202, 218, 228, 0.24);
+  drawSoftCloudPuff(ctx, 40 + mistDrift * 0.55, 108, 24, 6.2, 194, 214, 224, 0.22);
+
+  // Subtle warm candle flicker in castle windows & bridge lanterns
+  for (const [wx, wy, ww, wh, haloR, phase] of CASTLE_WINDOWS) {
+    const fl = 0.85 + 0.15 * Math.sin(t * 2.7 + phase) * Math.cos(t * 1.5 + phase * 0.7);
+    fillCircle(ctx, wx, wy, haloR, radGrad(ctx, wx, wy, 0.4, haloR, [
+      [0, `rgba(255, 214, 118, ${(0.36 * fl).toFixed(3)})`],
+      [0.50, `rgba(242, 158, 66, ${(0.14 * fl).toFixed(3)})`],
+      [1, 'rgba(230, 130, 50, 0)'],
+    ]));
+    drawCastleGothicWindow(ctx, wx, wy, ww, wh, `rgba(255, 236, 174, ${(0.88 * fl).toFixed(3)})`);
+  }
+  for (const [lx, ly, phase] of CASTLE_BRIDGE_LANTERNS) {
+    const fl = 0.86 + 0.14 * Math.sin(t * 3.1 + phase * 1.8);
+    drawAmberLantern(ctx, lx, ly, 5.2, [
+      [0, `rgba(255, 224, 140, ${(0.72 * fl).toFixed(3)})`],
+      [0.48, `rgba(244, 164, 68, ${(0.26 * fl).toFixed(3)})`],
+      [1, 'rgba(232, 136, 52, 0)'],
+    ], '#FFF2BF', 0.85);
+  }
+
+  // Animated sparkling waterfall cascade & soft mist pool beneath the cliff
+  for (const [x0, x1, lw, speed, phase, alpha] of CASTLE_WATERFALL_STREAMS) {
+    const u = (phase + t * speed) % 1;
+    const yStart = 90.2 + u * 11.5;
+    const yEnd = Math.min(107.6, yStart + 6.2);
+    const frac0 = (yStart - 90.2) / 17.4;
+    const frac1 = (yEnd - 90.2) / 17.4;
+    const sx0 = x0 + (x1 - x0) * frac0;
+    const sx1 = x0 + (x1 - x0) * frac1;
+    strokeCurves(ctx, [[sx0, yStart, (sx0 + sx1) * 0.5 - 0.5, (yStart + yEnd) * 0.5, sx1, yEnd]],
+      `rgba(240, 250, 255, ${(alpha * Math.sin(u * Math.PI)).toFixed(3)})`, lw, 'round');
+  }
+  const splashPulse = 0.78 + 0.22 * Math.sin(t * 2.4);
+  drawSoftCloudPuff(ctx, 155 + Math.sin(t * 1.2) * 1.2, 107.6, 11.5 * splashPulse, 3.4, 232, 245, 252, 0.58);
+  strokePolylines(ctx, [
+    [[146 + Math.sin(t * 1.8) * 1.4, 109.4], [164 - Math.sin(t * 1.6) * 1.2, 109.4]],
+    [[149 - Math.cos(t * 1.5) * 1.2, 111.2], [161 + Math.cos(t * 1.4) * 1.2, 111.2]],
+    [[151 + Math.sin(t * 2.1) * 1.0, 113.2], [159 - Math.sin(t * 1.9) * 1.0, 113.2]],
+  ], `rgba(226, 242, 252, ${(0.42 * splashPulse).toFixed(3)})`, 0.85, 'round');
+
+  // Shimmering golden-amber castle window & twilight water reflections on the mirror pond
+  for (let row = 0; row < 6; row += 1) {
+    const ry = 113 + row * 4.2;
+    const wave = Math.sin(t * 1.9 + row * 1.15) * 1.6;
+    const fl = 0.86 + 0.14 * Math.sin(t * 2.8 + row * 0.9);
+    const rw = (11.5 - row * 1.1) * fl;
+    const aGold = Math.max(0.08, (0.42 - row * 0.052) * fl);
+    ctx.fillStyle = `rgba(255, 206, 116, ${aGold.toFixed(3)})`;
+    ctx.fillRect(140.5 - rw * 0.5 + wave, ry, rw, 1.25);
+    if (row < 4) {
+      ctx.fillStyle = `rgba(252, 188, 96, ${(aGold * 0.65).toFixed(3)})`;
+      ctx.fillRect(156.5 - rw * 0.35 - wave * 0.7, ry + 1.0, rw * 0.68, 1.05);
+    }
+    const rTwilightW = 18 - row * 1.6 + Math.sin(t * 1.5 + row * 1.3) * 2.2;
+    ctx.fillStyle = `rgba(248, 220, 212, ${(0.24 - row * 0.03).toFixed(3)})`;
+    ctx.fillRect(96 - rTwilightW * 0.5 - wave * 0.8, 105 + row * 4.5, rTwilightW, 1.0);
+  }
+
+  // Lazily bobbing and twinkling warm golden fireflies above foreground foliage & pond
+  for (const [x0, y0, ax, ay, fx, fy, r, phase] of CASTLE_FIREFLIES) {
+    const fxPos = x0 + Math.sin(t * fx + phase) * ax;
+    const fyPos = y0 + Math.cos(t * fy + phase * 1.3) * ay;
+    const tw = 0.34 + 0.66 * (0.5 + 0.5 * Math.sin(t * 1.75 + phase * 2.1));
+    fillCircle(ctx, fxPos, fyPos, r * 4.4, radGrad(ctx, fxPos, fyPos, 0.2, r * 4.4, [
+      [0, `rgba(255, 236, 152, ${(0.64 * tw).toFixed(3)})`],
+      [0.45, `rgba(244, 186, 76, ${(0.24 * tw).toFixed(3)})`],
+      [1, 'rgba(232, 156, 48, 0)'],
+    ]));
+    fillCircle(ctx, fxPos, fyPos, r * (0.68 + 0.32 * tw), `rgba(255, 250, 212, ${(0.95 * tw).toFixed(3)})`);
+  }
+}
+
 const SCENE_RENDERERS = Object.freeze({
   underwater: [drawUnderwaterStatic, drawUnderwaterDynamic],
   beach: [drawBeachStatic, drawBeachDynamic],
   dragon: [drawDragonStatic, drawDragonDynamic],
   kyoto: [drawKyotoStatic, drawKyotoDynamic],
+  castle: [drawCastleStatic, drawCastleDynamic],
   milkyway: [drawMilkyWayStatic, drawMilkyWayDynamic],
 });
 
@@ -1246,7 +1745,7 @@ function renderThumbCanvas(canvas, sceneId, timeSec, staticCanvas) {
 
 /** Mounts the settings trigger and macOS-style popover panel. */
 export function createSettingsPopover({
-  mountEl, config, sound, version, onOpen, onConfigChange, onUninstall,
+  mountEl, config, sound, version, onOpen, onSceneHover, onConfigChange, onUninstall,
 } = {}) {
   if (!mountEl || typeof mountEl.appendChild !== 'function') {
     throw new TypeError('createSettingsPopover requires a valid DOM mountEl');
@@ -1350,6 +1849,9 @@ export function createSettingsPopover({
       el('div', { class: 'at-scene-thumb-wrap' }, thumbCanvas),
       el('span', { class: 'at-scene-card-label', text: cardSpec.label })
     );
+    const prewarmCard = () => { if (popoverOpen && !destroyed) onSceneHover?.(cardSpec.id); };
+    card.addEventListener('pointerenter', prewarmCard);
+    card.addEventListener('focus', prewarmCard);
     card.addEventListener('click', () => {
       lastActiveScene = cardSpec.id;
       playSound('playSceneSwitch', cardSpec.id);

@@ -43,6 +43,7 @@ import {
   buildRoundedRectPath,
 } from '../src/compat/selectors.mjs';
 import {
+  CRITICAL_HOST_SELECTORS,
   parseInstallArgs,
   getInstallStatus,
   runDoctorDiagnostics,
@@ -60,20 +61,31 @@ import {
 import { parseSetupArgs, startSetupServer } from '../src/cli/setup.mjs';
 import { ICON_NAMES } from '../src/ui/icons.mjs';
 import { createSettingsPopover } from '../src/ui/settings-popover.mjs';
-import { SCENE_PALETTES, SCENE_CROSSFADE_MS, getSceneColors } from '../src/effects/ascii-canvas.mjs';
+import {
+  SCENE_PALETTES,
+  SCENE_CROSSFADE_MS,
+  getSceneColors,
+  createAsciiBackground,
+} from '../src/effects/ascii-canvas.mjs';
 import { isLightEffortScene } from '../src/effects/effort-slider.mjs';
 import {
   SOUND_IDS,
   NOOP_SOUND_ENGINE,
   createSoundEngine,
 } from '../src/effects/sound-engine.mjs';
-import { parseInjectorArgs, startWatchDaemon } from '../src/runtime/injector.mjs';
+import {
+  parseInjectorArgs,
+  buildBootConfigScript,
+  startWatchDaemon,
+} from '../src/runtime/injector.mjs';
 import { CdpSession, getCandidateDevToolsPortFiles, isEligiblePageTarget } from '../src/runtime/cdp-client.mjs';
 import {
   ATELIER_VERSION,
   ATELIER_STYLE_ID,
   DESTROY_EXPRESSION,
   compactCss,
+  compactGlsl,
+  compactJsModule,
   loadBundledSoundBank,
   createBundleTemplate,
   buildInjectBundle,
@@ -3898,4 +3910,630 @@ test('update resilience & live reload: CdpSession error cleanup, authenticated /
   assert.ok(injectorSrc.includes('entry.port && endpointPort && entry.port !== endpointPort'), 'Watcher must evict stale sessions across CDP port switches');
   assert.ok(injectorSrc.includes("process.on('unhandledRejection'"), 'Watcher CLI must guard unhandledRejection during Antigravity restarts');
   assert.ok(injectorSrc.includes("process.on('uncaughtException'"), 'Watcher CLI must guard uncaughtException during Antigravity restarts');
+});
+
+/* -------------------------------------------------------------------------- */
+/* 14. Performance Optimizations: Compaction, Boot Config, Governor & GPU QA  */
+/* -------------------------------------------------------------------------- */
+
+test('compaction & bundle size: compactGlsl, compactJsModule, and integrated buildInjectBundle < 650 KB', () => {
+  // 1. compactGlsl preserves preprocessor directives (including backslash continuations) while stripping comments & shrinking
+  const sampleGlsl = `#version 300 es
+    // Line comment before precision
+    precision highp float;
+
+    /* Multi-line
+       block comment */
+    #define MIX_TWO(a, b, k) \\
+      mix((a), (b), clamp((k), 0.0, 1.0))
+
+    #ifdef USE_TINT
+      #define TINT_SCALE 1.25
+    #else
+      #define TINT_SCALE 1.0
+    #endif
+
+    in vec2 vUv;
+    out vec4 outColor;
+
+    float calc(float x) {
+      float y = x + 1.0; // inline comment
+      if (y >= 2.0 && y <= 5.0) {
+        return -y;
+      }
+      return MIX_TWO(x, y, 0.5) * TINT_SCALE;
+    }
+  `;
+  const glslOut = compactGlsl(sampleGlsl);
+  assert.equal(glslOut.includes('Line comment'), false, 'compactGlsl must strip // comments');
+  assert.equal(glslOut.includes('block comment'), false, 'compactGlsl must strip /* */ comments');
+  assert.equal(glslOut.includes('inline comment'), false, 'compactGlsl must strip trailing // comments');
+  const glslLines = glslOut.trimEnd().split('\n');
+  assert.equal(glslLines[0], '#version 300 es', '#version 300 es must remain first isolated line');
+  assert.ok(glslLines.includes('#define MIX_TWO(a, b, k) \\'), 'compactGlsl must preserve #define backslash continuation line');
+  assert.ok(glslLines.includes('mix((a), (b), clamp((k), 0.0, 1.0))'), 'compactGlsl must preserve continuation body on following line');
+  assert.ok(glslLines.includes('#ifdef USE_TINT'), 'compactGlsl must preserve #ifdef on its own line');
+  assert.ok(glslLines.includes('#else'), 'compactGlsl must preserve #else on its own line');
+  assert.ok(glslLines.includes('#endif'), 'compactGlsl must preserve #endif on its own line');
+  assert.ok(glslOut.includes('return -y;'), 'compactGlsl must preserve keyword space before unary minus');
+  assert.ok(glslOut.includes('y>=2.0&&y<=5.0'), 'compactGlsl must compact operators without corrupting compound tokens');
+  assert.ok(glslOut.length < sampleGlsl.length * 0.72, `Expected compactGlsl to shrink significantly (${glslOut.length} vs ${sampleGlsl.length})`);
+  assert.equal(compactGlsl(''), '');
+
+  // 2. compactJsModule preserves regex literals, division, string/template literals, and shrinks JS
+  const sampleJs = `
+    /* Leading block comment */
+    function runCheck(input, denom) {
+      // Line comment with /fake/regex and "quotes"
+      const single = 'keep // not comment /* intact */';
+      const dbl = "a + b = c";
+      const tmpl = \`hello \${input.trim()} /* keep in template */\`;
+      const reAfterAssign = /foo\\/bar[a/b]+/gi;
+      const reAfterReturn = (() => { return /baz\\d+/i; })();
+      let controlMatched = false;
+      if (reAfterAssign.test(input)) /qux/i.test(input) && (controlMatched = true);
+      const ratio = (100 / denom) / 2;
+      const shader = \`#version 300 es
+        // strip shader comment
+        precision highp float;
+        void main() { float a = 1.0 + 2.0; }
+      \`;
+      return { single, dbl, tmpl, reAfterReturn: reAfterReturn.source, controlMatched, ratio, shader };
+    }
+  `;
+  const jsOut = compactJsModule(sampleJs);
+  assert.equal(jsOut.includes('Leading block comment'), false);
+  assert.equal(jsOut.includes('Line comment with'), false);
+  assert.ok(jsOut.includes("'keep // not comment /* intact */'"), 'Single-quoted literal must remain verbatim');
+  assert.ok(jsOut.includes('"a + b = c"'), 'Double-quoted literal must remain verbatim');
+  assert.ok(jsOut.includes('/* keep in template */'), 'Non-GLSL template literal content must remain verbatim');
+  assert.ok(jsOut.includes('/foo\\/bar[a/b]+/gi'), 'RegExp literal with escaped slash and char class must survive');
+  assert.ok(jsOut.includes('return /baz\\d+/i'), 'RegExp literal after return keyword must keep separating space');
+  assert.equal(jsOut.includes('strip shader comment'), false, 'Embedded GLSL template comments should be compacted by default');
+  assert.ok(jsOut.includes('#version 300 es\nprecision highp float;'), 'Embedded GLSL #version line must stay newline-isolated');
+  assert.ok(jsOut.length < sampleJs.length * 0.85, `Expected compactJsModule to shrink JS (${jsOut.length} vs ${sampleJs.length})`);
+
+  // Verify compacted JS parses and executes identically to original
+  assert.doesNotThrow(() => new vm.Script(jsOut, { filename: 'compacted-sample.js' }));
+  const origFn = vm.runInNewContext(`${sampleJs}\nrunCheck;`);
+  const compFn = vm.runInNewContext(`${jsOut}\nrunCheck;`);
+  const origRes = origFn('  foo/baraa  ', 5);
+  const compRes = compFn('  foo/baraa  ', 5);
+  assert.equal(compRes.single, origRes.single);
+  assert.equal(compRes.dbl, origRes.dbl);
+  assert.equal(compRes.tmpl, origRes.tmpl);
+  assert.equal(compRes.reAfterReturn, origRes.reAfterReturn);
+  assert.equal(compRes.controlMatched, origRes.controlMatched);
+  assert.equal(compRes.ratio, origRes.ratio);
+  assert.ok(compRes.shader.startsWith('#version 300 es\n'));
+
+  // compactGlslTemplates: false leaves GLSL template literals untouched
+  const jsNoGlslCompact = compactJsModule(sampleJs, { compactGlslTemplates: false });
+  assert.ok(jsNoGlslCompact.includes('strip shader comment'));
+
+  // 3. Final integrated buildInjectBundle() byte size < 650 KB and executes cleanly in VM / new Function
+  const bundle = buildInjectBundle({ rootDir: ROOT_DIR, config: { asciiScene: 'milkyway' } });
+  const byteSize = Buffer.byteLength(bundle, 'utf8');
+  assert.ok(byteSize < 650 * 1024, `Integrated bundle byte size must be < 650 KB, got ${byteSize} bytes (${(byteSize / 1024).toFixed(1)} KB)`);
+  assert.ok(byteSize > 50 * 1024, `Integrated bundle unexpectedly small (${byteSize} bytes)`);
+  assert.doesNotThrow(() => new vm.Script(bundle, { filename: 'integrated-bundle.js' }));
+  assert.doesNotThrow(() => new Function(bundle), 'Integrated bundle must parse via new Function');
+});
+
+test('boot config & DOM-clobber guard: buildBootConfigScript, __agAtelierBootConfig override, scroll yield, and full cleanup', () => {
+  // 1. buildBootConfigScript sanitizes input, parses cleanly, and handles pre-boot + live applyConfig
+  const script = buildBootConfigScript({
+    asciiScene: 'kyoto',
+    asciiOpacity: 1.5,
+    soundVolume: 0.42,
+    effortLevel: 'low',
+    palette: 'legacy-bad',
+    mode: 'chat',
+    unknownInjected: true,
+  });
+  assert.ok(Buffer.byteLength(script, 'utf8') < 1024, 'Decoupled boot config script must stay compact (<1 KB)');
+  assert.doesNotThrow(() => new vm.Script(script, { filename: 'boot-config.js' }));
+  assert.equal(script.includes('legacy-bad'), false);
+  assert.equal(script.includes('unknownInjected'), false);
+
+  // Pre-boot execution (window.__agAtelier absent)
+  const preBootSandbox = { window: {} };
+  vm.runInNewContext(script, preBootSandbox);
+  assert.equal(preBootSandbox.window.__agAtelierBootConfig.asciiScene, 'kyoto');
+  assert.equal(preBootSandbox.window.__agAtelierBootConfig.asciiOpacity, 1);
+  assert.equal(preBootSandbox.window.__agAtelierBootConfig.soundVolume, 0.42);
+  assert.equal(preBootSandbox.window.__agAtelierBootConfig.effortLevel, 'low');
+
+  // Live execution (window.__agAtelier.applyConfig invoked)
+  let appliedCfg = null;
+  const liveSandbox = {
+    window: {
+      __agAtelier: {
+        applyConfig(cfg) { appliedCfg = cfg; },
+      },
+    },
+  };
+  vm.runInNewContext(script, liveSandbox);
+  assert.equal(appliedCfg?.asciiScene, 'kyoto');
+  assert.equal(appliedCfg?.soundVolume, 0.42);
+
+  // Helper to mount the compiled bundle in an isolated VM sandbox
+  const bundle = buildInjectBundle({ rootDir: ROOT_DIR, config: { asciiScene: 'milkyway', effortLevel: 'high', soundVolume: 0.65 } });
+
+  function runBundleWithBootScript(preScript) {
+    const rootAttrs = new Map();
+    const winListenerCalls = [];
+    const makeEl = (tag) => {
+      const attrs = new Map();
+      return {
+        nodeType: 1,
+        tagName: String(tag || 'DIV').toUpperCase(),
+        isConnected: true,
+        style: { getPropertyValue: () => '', setProperty() {}, removeProperty() {} },
+        dataset: {},
+        className: '',
+        textContent: '',
+        children: [],
+        classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        hasAttribute(k) { return attrs.has(k); },
+        removeAttribute(k) { attrs.delete(k); },
+        appendChild(c) { this.children.push(c); return c; },
+        prepend(c) { this.children.unshift(c); return c; },
+        remove() { this.isConnected = false; },
+        matches: () => false,
+        closest: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+        addEventListener() {},
+        removeEventListener() {},
+        getContext: () => null,
+        contains: () => false,
+      };
+    };
+
+    const rootEl = {
+      nodeType: 1,
+      tagName: 'HTML',
+      style: { getPropertyValue: () => '', setProperty() {}, removeProperty() {} },
+      setAttribute(k, v) { rootAttrs.set(k, String(v)); },
+      getAttribute(k) { return rootAttrs.has(k) ? rootAttrs.get(k) : null; },
+      hasAttribute(k) { return rootAttrs.has(k); },
+      removeAttribute(k) { rootAttrs.delete(k); },
+      matches: () => false,
+      closest: () => null,
+      appendChild() {},
+    };
+    const headEl = makeEl('HEAD');
+    const bodyEl = makeEl('BODY');
+    const docObj = {
+      readyState: 'complete',
+      hidden: false,
+      contentType: 'text/html',
+      documentElement: rootEl,
+      head: headEl,
+      body: bodyEl,
+      hasFocus: () => true,
+      createElement: (tag) => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    const sandbox = {
+      console,
+      CSS: { supports: () => false },
+      document: docObj,
+      navigator: { platform: 'Win32', userAgent: 'Windows' },
+      location: { protocol: 'http:', hostname: '127.0.0.1', pathname: '/', search: '', hash: '' },
+      performance: { now: () => 100, getEntriesByType: () => [] },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener(ev, fn, opt) { winListenerCalls.push({ ev, fn, opt }); },
+      removeEventListener() {},
+      requestAnimationFrame: () => 0,
+      cancelAnimationFrame() {},
+      setTimeout: () => 1,
+      clearTimeout() {},
+    };
+    sandbox.window = sandbox;
+    sandbox.top = sandbox;
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    if (preScript) vm.runInContext(preScript, ctx);
+    vm.runInContext(bundle, ctx);
+    return { sandbox, ctx, rootAttrs, winListenerCalls };
+  }
+
+  // 2. Same-realm buildBootConfigScript() pre-boot override wins over embedded config
+  const plainRun = runBundleWithBootScript(script);
+  assert.equal(plainRun.sandbox.window.__agAtelier.getConfig().asciiScene, 'kyoto');
+  assert.equal(plainRun.sandbox.window.__agAtelier.getConfig().soundVolume, 0.42);
+  assert.equal(plainRun.sandbox.window.__agAtelier.getConfig().effortLevel, 'low');
+  assert.equal(plainRun.rootAttrs.get('data-ag-scene'), 'kyoto');
+
+  // Verify passive capture scroll listener is registered on window
+  const scrollReg = plainRun.winListenerCalls.find((l) => l.ev === 'scroll');
+  assert.ok(scrollReg, 'Runtime bundle must register a window scroll yield listener');
+  assert.equal(scrollReg.opt?.capture, true);
+  assert.equal(scrollReg.opt?.passive, true);
+
+  // destroy() deletes window.__agAtelierBootConfig cleanly
+  plainRun.sandbox.window.__agAtelier.destroy();
+  assert.equal(Object.hasOwn(plainRun.sandbox.window, '__agAtelierBootConfig'), false, 'destroy() must delete window.__agAtelierBootConfig');
+  assert.equal(plainRun.sandbox.window.__agAtelier, undefined);
+
+  // 3. Null-prototype plain object is also accepted
+  const nullProtoRun = runBundleWithBootScript(
+    `window.__agAtelierBootConfig = Object.assign(Object.create(null), { asciiScene: 'castle', asciiOpacity: 0.55 });`
+  );
+  assert.equal(nullProtoRun.sandbox.window.__agAtelier.getConfig().asciiScene, 'castle');
+  assert.equal(nullProtoRun.sandbox.window.__agAtelier.getConfig().asciiOpacity, 0.55);
+  nullProtoRun.sandbox.window.__agAtelier.destroy();
+
+  // 4. DOM-clobber guard rejects same-realm non-plain objects (e.g. HTML element with id="__agAtelierBootConfig"), arrays, and primitives
+  for (const clobberSnippet of [
+    `class FakeDomClobberElement { constructor() { this.tagName = 'DIV'; this.asciiScene = 'dragon'; this.soundVolume = 0.01; } } window.__agAtelierBootConfig = new FakeDomClobberElement();`,
+    `window.__agAtelierBootConfig = ['dragon'];`,
+    `window.__agAtelierBootConfig = 'dragon';`,
+  ]) {
+    const guardedRun = runBundleWithBootScript(clobberSnippet);
+    assert.equal(
+      guardedRun.sandbox.window.__agAtelier.getConfig().asciiScene,
+      'milkyway',
+      'DOM-clobbered or non-plain __agAtelierBootConfig must be ignored in favor of embedded config'
+    );
+    guardedRun.sandbox.window.__agAtelier.destroy();
+  }
+
+  // 5. DESTROY_EXPRESSION deletes window.__agAtelierBootConfig even standalone
+  const destroySandbox = {
+    window: {
+      __agAtelierBootConfig: { asciiScene: 'dragon' },
+      __agAtelierDocScriptIds: ['1', '2'],
+    },
+    document: {
+      getElementById: () => null,
+      querySelectorAll: () => [],
+      documentElement: { removeAttribute() {}, style: { removeProperty() {} } },
+    },
+  };
+  const destroyRes = vm.runInNewContext(DESTROY_EXPRESSION, destroySandbox);
+  assert.equal(destroyRes?.reverted, true);
+  assert.equal(Object.hasOwn(destroySandbox.window, '__agAtelierBootConfig'), false, 'DESTROY_EXPRESSION must delete window.__agAtelierBootConfig');
+  assert.equal(Object.hasOwn(destroySandbox.window, '__agAtelierDocScriptIds'), false, 'DESTROY_EXPRESSION must delete window.__agAtelierDocScriptIds');
+});
+
+test('ascii-canvas optimization surface: notifyScroll, governor telemetry, software tier, context-loss lifecycle, and zero pow()/atan() in dragon/kyoto', async () => {
+  // 1. NOOP_CONTROLLER exposes notifyScroll and all governor telemetry fields
+  const noopCtrl = createAsciiBackground();
+  assert.equal(typeof noopCtrl.notifyScroll, 'function');
+  assert.doesNotThrow(() => noopCtrl.notifyScroll());
+  const noopInfo = noopCtrl.getDebugInfo();
+  for (const field of ['fboScale', 'fboW', 'fboH', 'avgFrameMs', 'qualityTier', 'softwareRenderer', 'scrollThrottled']) {
+    assert.ok(Object.hasOwn(noopInfo, field), `NOOP_CONTROLLER.getDebugInfo() missing field "${field}"`);
+  }
+  assert.equal(noopInfo.fboScale, 0);
+  assert.equal(noopInfo.qualityTier, 'high');
+  assert.equal(noopInfo.softwareRenderer, false);
+  assert.equal(noopInfo.scrollThrottled, false);
+
+  // 2. Mocked WebGL2 environment testing notifyScroll, governor telemetry, software renderer, and webglcontextlost/restored
+  function createMockWebGlEnv(rendererString) {
+    let parallelExtCalls = 0;
+    let nextHandleId = 1;
+    const deletedTextures = [];
+    const deletedFramebuffers = [];
+    const canvasListeners = new Map();
+    const timers = new Map();
+    let nextTimerId = 1;
+
+    const mockGl = {
+      VERTEX_SHADER: 0x8B31,
+      FRAGMENT_SHADER: 0x8B30,
+      LINK_STATUS: 0x8B82,
+      TEXTURE_2D: 0x0DE1,
+      TEXTURE0: 0x84C0,
+      TEXTURE1: 0x84C1,
+      TEXTURE2: 0x84C2,
+      TEXTURE3: 0x84C3,
+      TEXTURE_MIN_FILTER: 0x2801,
+      TEXTURE_MAG_FILTER: 0x2800,
+      TEXTURE_WRAP_S: 0x2802,
+      TEXTURE_WRAP_T: 0x2803,
+      LINEAR: 0x2601,
+      NEAREST: 0x2600,
+      CLAMP_TO_EDGE: 0x812F,
+      RGBA: 0x1908,
+      RGBA8: 0x8058,
+      UNSIGNED_BYTE: 0x1401,
+      FRAMEBUFFER: 0x8D40,
+      COLOR_ATTACHMENT0: 0x8CE0,
+      COLOR_BUFFER_BIT: 0x4000,
+      TRIANGLES: 0x0004,
+      RENDERER: 0x1F01,
+      getExtension(name) {
+        if (name === 'KHR_parallel_shader_compile') {
+          parallelExtCalls += 1;
+          return { COMPLETION_STATUS_KHR: 0x91B1 };
+        }
+        if (name === 'WEBGL_debug_renderer_info') {
+          return { UNMASKED_RENDERER_WEBGL: 0x9246 };
+        }
+        return null;
+      },
+      getParameter(pname) {
+        if (pname === 0x9246 || pname === 0x1F01) return rendererString;
+        return '';
+      },
+      createVertexArray: () => ({ kind: 'vao', id: nextHandleId++ }),
+      bindVertexArray() {},
+      deleteVertexArray() {},
+      createShader: () => ({ kind: 'shader', id: nextHandleId++ }),
+      shaderSource() {},
+      compileShader() {},
+      deleteShader() {},
+      createProgram: () => ({ kind: 'prog', id: nextHandleId++ }),
+      attachShader() {},
+      linkProgram() {},
+      getProgramParameter: () => true,
+      deleteProgram() {},
+      useProgram() {},
+      getUniformLocation: (_p, name) => ({ name }),
+      uniform1i() {},
+      uniform1f() {},
+      uniform2f() {},
+      uniform3f() {},
+      createTexture: () => ({ kind: 'tex', id: nextHandleId++ }),
+      activeTexture() {},
+      bindTexture() {},
+      texParameteri() {},
+      texImage2D() {},
+      deleteTexture(t) { deletedTextures.push(t); },
+      createFramebuffer: () => ({ kind: 'fbo', id: nextHandleId++ }),
+      bindFramebuffer() {},
+      framebufferTexture2D() {},
+      drawBuffers() {},
+      deleteFramebuffer(fb) { deletedFramebuffers.push(fb); },
+      viewport() {},
+      clearColor() {},
+      clear() {},
+      drawArrays() {},
+    };
+
+    const mock2d = {
+      clearRect() {},
+      fillText() {},
+      fillStyle: '',
+      font: '',
+      textAlign: '',
+      textBaseline: '',
+    };
+
+    let createdCanvases = 0;
+    const makeCanvas = () => {
+      createdCanvases += 1;
+      const isMain = createdCanvases === 1;
+      return {
+        className: '',
+        width: 0,
+        height: 0,
+        style: {},
+        setAttribute() {},
+        getContext(type) {
+          if (type === 'webgl2' && isMain) return mockGl;
+          if (type === '2d') return mock2d;
+          return null;
+        },
+        addEventListener(ev, fn) {
+          if (!canvasListeners.has(ev)) canvasListeners.set(ev, new Set());
+          canvasListeners.get(ev).add(fn);
+        },
+        removeEventListener(ev, fn) {
+          canvasListeners.get(ev)?.delete(fn);
+        },
+        remove() {},
+      };
+    };
+
+    const container = {
+      children: [],
+      appendChild(c) { this.children.push(c); return c; },
+      getBoundingClientRect: () => ({ width: 1440, height: 900 }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    const mockDoc = {
+      hidden: false,
+      hasFocus: () => true,
+      createElement: (tag) => (tag === 'canvas' ? makeCanvas() : {}),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    const mockWin = {
+      devicePixelRatio: 1,
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame() {},
+      setTimeout(fn, ms) {
+        const id = nextTimerId++;
+        timers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout(id) { timers.delete(id); },
+    };
+
+    return {
+      container,
+      mockDoc,
+      mockWin,
+      canvasListeners,
+      timers,
+      deletedTextures,
+      deletedFramebuffers,
+      getParallelExtCalls: () => parallelExtCalls,
+    };
+  }
+
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  try {
+    // 2a. Hardware GPU controller: telemetry, notifyScroll throttle/recovery, and context-loss/restore
+    const hw = createMockWebGlEnv('ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 Direct3D11, D3D11)');
+    globalThis.document = hw.mockDoc;
+    globalThis.window = hw.mockWin;
+
+    const ctrl = createAsciiBackground({ container: hw.container, scene: 'dragon', opacity: 0.9, reducedMotion: false });
+    const info = ctrl.getDebugInfo();
+    assert.equal(info.renderer, 'webgl2');
+    assert.equal(info.qualityTier, 'high');
+    assert.equal(info.fboScale, 0.42);
+    assert.ok(info.fboW > 0 && info.fboH > 0, `Expected positive FBO dimensions, got ${info.fboW}x${info.fboH}`);
+    assert.equal(info.avgFrameMs, 0);
+    assert.equal(info.softwareRenderer, false);
+    assert.equal(info.scrollThrottled, false);
+    assert.equal(info.targetFps, 24);
+    assert.equal(hw.getParallelExtCalls(), 2, 'Initial construction + initWebGL fetch KHR_parallel_shader_compile');
+
+    // notifyScroll throttles targetFps to <= 8 and recovers when yield timer fires
+    ctrl.notifyScroll();
+    const scrolledInfo = ctrl.getDebugInfo();
+    assert.equal(scrolledInfo.scrollThrottled, true);
+    assert.equal(scrolledInfo.targetFps, 8);
+
+    const scrollTimerEntry = [...hw.timers.entries()].find(([, t]) => t.ms === 180);
+    assert.ok(scrollTimerEntry, 'Expected 180ms scroll yield recovery timer');
+    hw.timers.delete(scrollTimerEntry[0]);
+    scrollTimerEntry[1].fn();
+    assert.equal(ctrl.getDebugInfo().scrollThrottled, false);
+    assert.equal(ctrl.getDebugInfo().targetFps, 24);
+
+    // webglcontextlost nulls handles so webglcontextrestored never deletes stale handles and re-fetches KHR_parallel_shader_compile
+    let defaultPrevented = false;
+    for (const fn of hw.canvasListeners.get('webglcontextlost') || []) {
+      fn({ preventDefault() { defaultPrevented = true; } });
+    }
+    assert.equal(defaultPrevented, true, 'webglcontextlost must call e.preventDefault()');
+    const lostInfo = ctrl.getDebugInfo();
+    assert.equal(lostInfo.renderer, 'none');
+    assert.equal(lostInfo.fboW, 0);
+    assert.equal(lostInfo.fboH, 0);
+
+    const parallelBeforeRestore = hw.getParallelExtCalls();
+    hw.deletedTextures.length = 0;
+    hw.deletedFramebuffers.length = 0;
+    for (const fn of hw.canvasListeners.get('webglcontextrestored') || []) {
+      fn();
+    }
+    assert.equal(hw.getParallelExtCalls(), parallelBeforeRestore + 1, 'webglcontextrestored must re-fetch KHR_parallel_shader_compile via initWebGL()');
+    assert.equal(hw.deletedTextures.length, 0, 'webglcontextrestored must not call deleteTexture on nulled pre-loss handles');
+    assert.equal(hw.deletedFramebuffers.length, 0, 'webglcontextrestored must not call deleteFramebuffer on nulled pre-loss handles');
+    const restoredInfo = ctrl.getDebugInfo();
+    assert.equal(restoredInfo.renderer, 'webgl2');
+    assert.ok(restoredInfo.fboW > 0 && restoredInfo.fboH > 0);
+    ctrl.destroy();
+
+    // 2b. Software renderer auto-starts in eco tier with SOFTWARE_FBO_SCALE (0.26)
+    const sw = createMockWebGlEnv('Google Inc. (Google) ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))');
+    globalThis.document = sw.mockDoc;
+    globalThis.window = sw.mockWin;
+    const swCtrl = createAsciiBackground({ container: sw.container, scene: 'kyoto', opacity: 0.9, reducedMotion: false });
+    const swInfo = swCtrl.getDebugInfo();
+    assert.equal(swInfo.softwareRenderer, true);
+    assert.equal(swInfo.qualityTier, 'eco');
+    assert.equal(swInfo.fboScale, 0.26);
+    assert.equal(swInfo.targetFps, 14);
+    swCtrl.destroy();
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+    if (origWin === undefined) delete globalThis.window;
+    else globalThis.window = origWin;
+  }
+
+  // 3. Static source verification: webglcontextlost handle nulling, initWebGL KHR_parallel_shader_compile re-fetch, and zero pow()/atan() in FRAG_DRAGON & FRAG_KYOTO
+  const asciiSrc = await fs.readFile(path.join(ROOT_DIR, 'src/effects/ascii-canvas.mjs'), 'utf8');
+
+  const lostMatch = asciiSrc.match(/listen\(canvas,\s*'webglcontextlost'[\s\S]*?\}\);/);
+  assert.ok(lostMatch, 'Expected webglcontextlost listener in ascii-canvas.mjs');
+  for (const sym of ['vao', 'postEntry', 'colorTex', 'metaTex', 'atlasTex', 'fbo', 'fadePrevTex', 'fadePrevFbo', 'dummyPrevTex']) {
+    assert.ok(lostMatch[0].includes(sym), `webglcontextlost handler must null out "${sym}"`);
+  }
+  assert.ok(lostMatch[0].includes('resetGlState()'), 'webglcontextlost handler must call resetGlState()');
+
+  const initMatch = asciiSrc.match(/function initWebGL\(\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(initMatch, 'Expected initWebGL() function in ascii-canvas.mjs');
+  assert.ok(
+    initMatch[0].includes("parallelExt = gl.getExtension('KHR_parallel_shader_compile')"),
+    'initWebGL() must re-fetch KHR_parallel_shader_compile after context restore'
+  );
+
+  const dragonStart = asciiSrc.indexOf('const FRAG_DRAGON = GLSL_COMMON +');
+  const kyotoStart = asciiSrc.indexOf('const FRAG_KYOTO = GLSL_COMMON +');
+  const castleStart = asciiSrc.indexOf('const FRAG_CASTLE = GLSL_COMMON +');
+  assert.ok(dragonStart > 0 && kyotoStart > dragonStart && castleStart > kyotoStart);
+
+  const dragonBody = asciiSrc.slice(dragonStart, kyotoStart);
+  const kyotoBody = asciiSrc.slice(kyotoStart, castleStart);
+  assert.equal(/\bpow\s*\(/.test(dragonBody), false, 'FRAG_DRAGON must contain zero pow() calls for fast D3D11 FXC/GPU execution');
+  assert.equal(/\batan\s*\(/.test(dragonBody), false, 'FRAG_DRAGON must contain zero atan() calls for fast D3D11 FXC/GPU execution');
+  assert.equal(/\bpow\s*\(/.test(kyotoBody), false, 'FRAG_KYOTO must contain zero pow() calls for fast D3D11 FXC/GPU execution');
+  assert.equal(/\batan\s*\(/.test(kyotoBody), false, 'FRAG_KYOTO must contain zero atan() calls for fast D3D11 FXC/GPU execution');
+});
+
+test('verify:gpu & doctor telemetry: package.json script, scripts/verify-gpu.mjs security/loopback invariants, and CRITICAL_HOST_SELECTORS', async () => {
+  // 1. package.json registers "verify:gpu"
+  const pkg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+  assert.equal(pkg.scripts?.['verify:gpu'], 'node scripts/verify-gpu.mjs', 'package.json must expose verify:gpu script');
+
+  // 2. scripts/verify-gpu.mjs exists and obeys all security, loopback, and hygiene invariants
+  const verifyPath = path.join(ROOT_DIR, 'scripts/verify-gpu.mjs');
+  const verifySrc = await fs.readFile(verifyPath, 'utf8');
+  assert.ok(verifySrc.length > 2000, 'Expected non-trivial scripts/verify-gpu.mjs');
+  assert.equal(/[\u0400-\u04FF]/.test(verifySrc), false, 'scripts/verify-gpu.mjs must contain zero Cyrillic characters');
+
+  // No forbidden CDP domains, internal RPCs, AV redlines, dynamic eval, or external network APIs
+  assert.equal(
+    /\b(Network|Fetch|Debugger|Storage|DOMStorage|Cookies|IndexedDB|CacheStorage|Security|Emulation|Profiler|Tracing)\.[A-Za-z_][A-Za-z0-9_]*/.test(verifySrc),
+    false,
+    'scripts/verify-gpu.mjs must not use forbidden CDP domains'
+  );
+  assert.equal(/from\s+['"](?:node:)?https['"]/.test(verifySrc), false, 'scripts/verify-gpu.mjs must not import node:https');
+  assert.equal(/\b(XMLHttpRequest|sendBeacon)\b/.test(verifySrc), false, 'scripts/verify-gpu.mjs must not use XHR/sendBeacon');
+  assert.equal(/(?<![.\w$])eval\s*\(|\bnew\s+Function\s*\(/.test(verifySrc), false, 'scripts/verify-gpu.mjs must not use eval() or new Function()');
+  assert.equal(/\b(taskkill|WScript\.Shell|Add-Type|mshta|certutil|rundll32)\b/i.test(verifySrc), false, 'scripts/verify-gpu.mjs must contain zero AV redlines');
+
+  // Every URL literal in scripts/verify-gpu.mjs must strictly target loopback (127.0.0.1 / localhost / [::1])
+  const urlMatches = verifySrc.match(/\b(?:https?|wss?):\/\/[^\s'"`<>)]+/gi) || [];
+  const loopbackRe = /^(?:https?|wss?):\/\/(?:127\.0\.0\.1|localhost|\[::1\]|\(\?:127\\\.0\\\.0\\\.1)/i;
+  for (const u of urlMatches) {
+    assert.ok(loopbackRe.test(u), `scripts/verify-gpu.mjs contains non-loopback URL literal: ${u}`);
+  }
+
+  // Exported helper findChromiumBinary handles explicit missing binary safely without launching a process
+  const verifyMod = await import('../scripts/verify-gpu.mjs');
+  assert.equal(typeof verifyMod.findChromiumBinary, 'function');
+  assert.deepEqual(
+    verifyMod.findChromiumBinary(path.join(os.tmpdir(), 'definitely-missing-browser-binary-xyz')),
+    { path: null, explicit: true }
+  );
+
+  // 3. CRITICAL_HOST_SELECTORS contract in src/cli/install.mjs
+  assert.ok(Object.isFrozen(CRITICAL_HOST_SELECTORS));
+  assert.deepEqual([...CRITICAL_HOST_SELECTORS], [
+    'shell',
+    'mainContentBody',
+    'conversationView',
+    'composerBox',
+    'composerFooter',
+    'modelSelectorTrigger',
+  ]);
 });

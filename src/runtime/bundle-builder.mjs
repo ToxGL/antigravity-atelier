@@ -86,6 +86,7 @@ export const DESTROY_EXPRESSION = `(() => {
     }
     if (typeof window !== 'undefined') {
       delete window.__agAtelier;
+      delete window.__agAtelierBootConfig;
       delete window.__agAtelierDocScriptIds;
     }
   } catch {}
@@ -199,7 +200,412 @@ export function compactCss(css) {
   return out.trim();
 }
 
+const GLSL_TIGHT_CHARS = '(){}[],;?:=<>!*/%&|^~+-';
+const GLSL_NO_MERGE_PAIRS = new Set([
+  '++', '--', '//', '/*', '*/', '<<', '>>', '&&', '||',
+  '==', '!=', '<=', '>=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^='
+]);
+const GLSL_KEEP_SPACE_AFTER_KEYWORDS = new Set([
+  'return', 'case', 'else', 'in', 'out', 'inout', 'const', 'uniform',
+  'struct', 'precision', 'lowp', 'mediump', 'highp', 'flat', 'smooth', 'centroid', 'invariant', 'layout'
+]);
+
+const isIdentChar = (ch) => {
+  if (!ch) return false;
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36 || c >= 128;
+};
+
+const isGlslWordChar = (ch) => {
+  if (!ch) return false;
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+};
+
+function readTrailingWord(str) {
+  let end = str.length;
+  let start = end;
+  while (start > 0 && isGlslWordChar(str[start - 1])) start -= 1;
+  return start < end ? str.slice(start, end) : '';
+}
+
+function compactGlslCodeLine(line) {
+  const collapsed = line.replace(/[ \t]+/g, ' ').trim();
+  if (!collapsed) return '';
+  let out = '';
+  for (let i = 0, n = collapsed.length; i < n; i += 1) {
+    const ch = collapsed[i];
+    if (ch === ' ') {
+      const prev = out.length > 0 ? out[out.length - 1] : '';
+      const next = i + 1 < n ? collapsed[i + 1] : '';
+      if (!prev || !next) continue;
+      const touchesTight = GLSL_TIGHT_CHARS.includes(prev) || GLSL_TIGHT_CHARS.includes(next);
+      if (touchesTight && !GLSL_NO_MERGE_PAIRS.has(prev + next)) {
+        if (isGlslWordChar(prev) && '+-!~('.includes(next) && GLSL_KEEP_SPACE_AFTER_KEYWORDS.has(readTrailingWord(out))) {
+          out += ' ';
+        }
+        continue;
+      }
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** Safe GLSL ES 3.00 compactor preserving all preprocessor directives on their own newline-terminated lines. */
+export function compactGlsl(source) {
+  if (typeof source !== 'string' || !source) return '';
+  const normalized = source.replace(/\r\n?/g, '\n');
+  const hadTrailingNewline = normalized.endsWith('\n');
+
+  // Pass 1: strip // and /* ... */ comments without merging adjacent tokens or breaking line structure
+  let stripped = '';
+  for (let i = 0, n = normalized.length; i < n; i += 1) {
+    const ch = normalized[i];
+    const next = i + 1 < n ? normalized[i + 1] : '';
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && normalized[i] !== '\n') i += 1;
+      if (i < n && normalized[i] === '\n') stripped += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      let sawNl = false;
+      while (i < n && !(normalized[i] === '*' && normalized[i + 1] === '/')) {
+        if (normalized[i] === '\n') sawNl = true;
+        i += 1;
+      }
+      i += 1;
+      stripped += sawNl ? '\n' : ' ';
+      continue;
+    }
+    stripped += ch;
+  }
+
+  // Pass 2: compact lines while keeping #version / #define / #if* / #else / #endif directives isolated
+  const rawLines = stripped.split('\n');
+  const outLines = [];
+  let inDirectiveCont = false;
+  let lastWasDirective = false;
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const trimmed = rawLines[i].replace(/^[ \t]+|[ \t]+$/g, '');
+    if (!trimmed) {
+      if (inDirectiveCont) inDirectiveCont = false;
+      continue;
+    }
+    const isDirective = inDirectiveCont || trimmed.startsWith('#');
+    if (isDirective) {
+      const compactDir = trimmed.replace(/[ \t]+/g, ' ');
+      outLines.push(compactDir);
+      inDirectiveCont = compactDir.endsWith('\\');
+      lastWasDirective = true;
+    } else {
+      const compactLine = compactGlslCodeLine(trimmed);
+      if (compactLine) {
+        outLines.push(compactLine);
+        lastWasDirective = false;
+      }
+    }
+  }
+
+  if (outLines.length === 0) return '';
+  const body = outLines.join('\n');
+  return (hadTrailingNewline || lastWasDirective) ? `${body}\n` : body;
+}
+
+const JS_REGEX_AFTER_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'delete', 'void', 'typeof', 'yield',
+  'await', 'in', 'instanceof', 'of', 'new', 'else', 'do', 'export', 'default'
+]);
+const JS_CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+const JS_MULTI_OPS = [
+  '>>>=', '===', '!==', '>>>', '<<=', '>>=', '**=', '&&=', '||=', '??=', '...',
+  '=>', '<=', '>=', '==', '!=', '++', '--', '<<', '>>', '**', '&&', '||', '??', '?.',
+  '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^='
+];
+const JS_NO_MERGE_PAIRS = new Set([
+  '++', '--', '**', '<<', '>>', '<=', '>=', '==', '!=', '&&', '||', '??', '?.',
+  '=>', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '//', '/*', '*/', '<!', '->', '..'
+]);
+const GLSL_SIG_RE = /(?:^|\n)[ \t]*(?:#version\s+\d+|precision\s+(?:highp|mediump|lowp)\s+float;|layout\s*\(\s*location\s*=|(?:const\s+)?(?:float|vec[234]|mat[234]|int|void)\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s*\{)/;
+const NON_GLSL_JS_HINT_RE = /(?:=>|\b(?:document|window|globalThis)\.[A-Za-z_$]|\b(?:import|export)\s+(?:const|let|function|default|\{))/;
+
+function isGlslTemplateQuasis(quasis) {
+  if (!Array.isArray(quasis) || quasis.length === 0) return false;
+  for (let i = 0; i < quasis.length; i += 1) {
+    if (quasis[i].includes('\\')) return false;
+  }
+  const joined = quasis.join('__AG_GLSL_SLOT__');
+  if (!joined.includes('\n')) return false;
+  if (NON_GLSL_JS_HINT_RE.test(joined)) return false;
+  return GLSL_SIG_RE.test(joined);
+}
+
+function needsJsSpace(prevTok, nextTok) {
+  if (!prevTok || !nextTok) return false;
+  const p = prevTok.text;
+  const q = nextTok.text;
+  const pEnd = p[p.length - 1];
+  const nStart = q[0];
+  if (isIdentChar(pEnd) && isIdentChar(nStart)) return true;
+  if (prevTok.kind === 'number' && nStart === '.') return true;
+  if (prevTok.kind === 'word' && nextTok.kind === 'regex') return true;
+  if (JS_NO_MERGE_PAIRS.has(pEnd + nStart)) return true;
+  return false;
+}
+
+function scanJsRange(src, startIndex, stopOnCloseBrace, compactGlslTemplates) {
+  const n = src.length;
+  let i = startIndex;
+  let out = '';
+  let prevTok = null;
+  let sawSpace = false;
+  let sawNewline = false;
+  let regexAllowed = true;
+  let prevWasDot = false;
+  let prevKeyword = '';
+  const parenStack = [];
+  let braceDepth = 0;
+
+  const emitToken = (kind, text) => {
+    if (prevTok) {
+      if (sawNewline) out += '\n';
+      else if (sawSpace && needsJsSpace(prevTok, { kind, text })) out += ' ';
+    }
+    out += text;
+    prevTok = { kind, text };
+    sawSpace = false;
+    sawNewline = false;
+  };
+
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : '';
+
+    // Whitespace & line terminators
+    if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v') {
+      sawSpace = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029') {
+      sawNewline = true;
+      if (ch === '\r' && next === '\n') i += 2;
+      else i += 1;
+      continue;
+    }
+
+    // Comments
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && src[i] !== '\n' && src[i] !== '\r' && src[i] !== '\u2028' && src[i] !== '\u2029') i += 1;
+      sawSpace = true;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      let commentHasNl = false;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n' || src[i] === '\r' || src[i] === '\u2028' || src[i] === '\u2029') commentHasNl = true;
+        i += 1;
+      }
+      i += 2;
+      if (commentHasNl) sawNewline = true;
+      else sawSpace = true;
+      continue;
+    }
+
+    // Single or double quoted string literal (verbatim)
+    if (ch === "'" || ch === '"') {
+      const start = i;
+      i += 1;
+      while (i < n) {
+        const sc = src[i];
+        if (sc === '\\') { i += 2; continue; }
+        i += 1;
+        if (sc === ch) break;
+      }
+      emitToken('string', src.slice(start, i));
+      regexAllowed = false;
+      prevWasDot = false;
+      prevKeyword = '';
+      continue;
+    }
+
+    // Template literal with recursive ${...} scanning & optional GLSL compaction
+    if (ch === '`') {
+      i += 1;
+      const quasis = [];
+      const exprs = [];
+      let qStart = i;
+      while (i < n) {
+        const tc = src[i];
+        if (tc === '\\') { i += 2; continue; }
+        if (tc === '`') {
+          quasis.push(src.slice(qStart, i));
+          i += 1;
+          break;
+        }
+        if (tc === '$' && src[i + 1] === '{') {
+          quasis.push(src.slice(qStart, i));
+          i += 2;
+          const exprRes = scanJsRange(src, i, true, compactGlslTemplates);
+          exprs.push(exprRes.code);
+          i = exprRes.nextIndex;
+          qStart = i;
+          continue;
+        }
+        i += 1;
+      }
+
+      let tmplText;
+      if (compactGlslTemplates && isGlslTemplateQuasis(quasis)) {
+        let markerPrefix = '__AG_GI_';
+        const rawAll = quasis.join('');
+        while (rawAll.includes(markerPrefix)) markerPrefix += '_';
+        let combined = quasis[0];
+        for (let k = 0; k < exprs.length; k += 1) {
+          combined += `${markerPrefix}${k}__${quasis[k + 1]}`;
+        }
+        let compactedGlsl = compactGlsl(combined);
+        for (let k = 0; k < exprs.length; k += 1) {
+          compactedGlsl = compactedGlsl.replace(`${markerPrefix}${k}__`, () => `\${${exprs[k]}}`);
+        }
+        tmplText = `\`${compactedGlsl}\``;
+      } else {
+        tmplText = `\`${quasis[0]}`;
+        for (let k = 0; k < exprs.length; k += 1) {
+          tmplText += `\${${exprs[k]}}${quasis[k + 1]}`;
+        }
+        tmplText += '`';
+      }
+
+      emitToken('template', tmplText);
+      regexAllowed = false;
+      prevWasDot = false;
+      prevKeyword = '';
+      continue;
+    }
+
+    // RegExp literal (only when allowed by preceding token grammar)
+    if (ch === '/' && regexAllowed) {
+      const start = i;
+      i += 1;
+      let inClass = false;
+      while (i < n) {
+        const rc = src[i];
+        if (rc === '\\') { i += 2; continue; }
+        if (rc === '[') inClass = true;
+        else if (rc === ']') inClass = false;
+        else if (rc === '/' && !inClass) { i += 1; break; }
+        else if (rc === '\n' || rc === '\r') break;
+        i += 1;
+      }
+      while (i < n && /[A-Za-z]/.test(src[i])) i += 1;
+      emitToken('regex', src.slice(start, i));
+      regexAllowed = false;
+      prevWasDot = false;
+      prevKeyword = '';
+      continue;
+    }
+
+    // Number literal (hex/bin/oct/float/scientific/bigint)
+    if ((ch >= '0' && ch <= '9') || (ch === '.' && next >= '0' && next <= '9')) {
+      const start = i;
+      if (ch === '0' && (next === 'x' || next === 'X' || next === 'b' || next === 'B' || next === 'o' || next === 'O')) {
+        i += 2;
+        while (i < n && /[0-9A-Fa-f_]/.test(src[i])) i += 1;
+      } else {
+        while (i < n && ((src[i] >= '0' && src[i] <= '9') || src[i] === '_')) i += 1;
+        if (i < n && src[i] === '.') {
+          i += 1;
+          while (i < n && ((src[i] >= '0' && src[i] <= '9') || src[i] === '_')) i += 1;
+        }
+        if (i < n && (src[i] === 'e' || src[i] === 'E')) {
+          i += 1;
+          if (i < n && (src[i] === '+' || src[i] === '-')) i += 1;
+          while (i < n && ((src[i] >= '0' && src[i] <= '9') || src[i] === '_')) i += 1;
+        }
+      }
+      if (i < n && src[i] === 'n') i += 1;
+      emitToken('number', src.slice(start, i));
+      regexAllowed = false;
+      prevWasDot = false;
+      prevKeyword = '';
+      continue;
+    }
+
+    // Identifier / keyword / private field
+    if (isIdentChar(ch) || (ch === '#' && isIdentChar(next))) {
+      const start = i;
+      i += 1;
+      while (i < n && isIdentChar(src[i])) i += 1;
+      const word = src.slice(start, i);
+      emitToken('word', word);
+      if (prevWasDot) {
+        regexAllowed = false;
+        prevKeyword = '';
+      } else {
+        regexAllowed = JS_REGEX_AFTER_KEYWORDS.has(word);
+        prevKeyword = word;
+      }
+      prevWasDot = false;
+      continue;
+    }
+
+    // Closing brace of a template ${...} expression
+    if (stopOnCloseBrace && ch === '}' && braceDepth === 0) {
+      return { code: out, nextIndex: i + 1 };
+    }
+
+    // Multi-character or single-character punctuator / operator
+    let op = ch;
+    for (let k = 0; k < JS_MULTI_OPS.length; k += 1) {
+      const cand = JS_MULTI_OPS[k];
+      if (src.startsWith(cand, i)) { op = cand; break; }
+    }
+    i += op.length;
+
+    if (op === '(') {
+      parenStack.push(JS_CONTROL_HEADER_KEYWORDS.has(prevKeyword));
+      regexAllowed = true;
+    } else if (op === ')') {
+      regexAllowed = Boolean(parenStack.pop());
+    } else if (op === '{') {
+      braceDepth += 1;
+      regexAllowed = true;
+    } else if (op === '}') {
+      if (braceDepth > 0) braceDepth -= 1;
+      regexAllowed = true;
+    } else if (op === ']' || op === '++' || op === '--' || op === '.' || op === '?.') {
+      regexAllowed = false;
+    } else {
+      regexAllowed = true;
+    }
+
+    prevWasDot = op === '.' || op === '?.';
+    prevKeyword = '';
+    emitToken('op', op);
+  }
+
+  return { code: out, nextIndex: i };
+}
+
+/** Safe scanner-based JS module compactor preserving strings, regexes, templates, ASI newlines, and compacting GLSL shaders. */
+export function compactJsModule(source, options = {}) {
+  if (typeof source !== 'string' || !source) return '';
+  const compactGlslTemplates = options.compactGlslTemplates !== false;
+  return scanJsRange(source, 0, false, compactGlslTemplates).code;
+}
+
 const CONFIG_PLACEHOLDER = '__AG_ATELIER_INITIAL_CONFIG_JSON_SLOT__';
+const MODULES_PLACEHOLDER = '__AG_ATELIER_COMPILED_MODULES_SLOT__';
+const CSS_PLACEHOLDER = '__AG_ATELIER_BUNDLED_CSS_SLOT__';
+const SOUNDS_PLACEHOLDER = '__AG_ATELIER_BUNDLED_SOUNDS_SLOT__';
 
 export function createBundleTemplate(options = {}) {
   const rootDir = options.rootDir ? path.resolve(options.rootDir) : DEFAULT_ROOT_DIR;
@@ -211,10 +617,10 @@ export function createBundleTemplate(options = {}) {
   const relPathToVar = new Map(MODULE_SPECS.map((s) => [s.relPath, `__mod_${s.id}`]));
   const compiledModules = MODULE_SPECS.map((spec) => {
     const source = fs.readFileSync(path.join(rootDir, spec.relPath), 'utf8');
-    return `/* === Module: ${spec.relPath} === */\n${compileModuleClosure({ ...spec, source }, relPathToVar)}`;
-  }).join('\n\n');
+    return compactJsModule(compileModuleClosure({ ...spec, source }, relPathToVar));
+  }).join('\n');
 
-  const templateSource = `(() => {
+  const rawRuntimeShell = `(() => {
   'use strict';
   if (typeof window === 'undefined' || typeof document === 'undefined' || window !== window.top) return null;
   // Never mount Atelier inside PDF viewer documents, plugin sidecars, or external web pages
@@ -233,7 +639,7 @@ export function createBundleTemplate(options = {}) {
 
   try { window.__agAtelier?.destroy?.(); } catch {}
 
-${compiledModules}
+  ${MODULES_PLACEHOLDER}
 
   const { sanitizeConfig, mergeConfig } = __mod_schema;
   const {
@@ -250,8 +656,8 @@ ${compiledModules}
   const VERSION = ${JSON.stringify(ATELIER_VERSION)};
   const STYLE_ID = ${JSON.stringify(ATELIER_STYLE_ID)};
   const BINDING_NAME = ${JSON.stringify(ATELIER_BINDING_NAME)};
-  const BUNDLED_CSS = ${JSON.stringify(combinedCss)};
-  const BUNDLED_SOUNDS = ${JSON.stringify(loadBundledSoundBank(rootDir))};
+  const BUNDLED_CSS = ${CSS_PLACEHOLDER};
+  const BUNDLED_SOUNDS = ${SOUNDS_PLACEHOLDER};
   const ROOT_ATTRS = ${JSON.stringify(ROOT_ATTRS)};
   const HOLE_SVG_NS = 'http://www.w3.org/2000/svg';
   const HOLE_MASK_SVG_ID = 'ag-atelier-browser-hole-svg';
@@ -264,7 +670,7 @@ ${compiledModules}
   );
   const FAST_RECONCILE_MS = 40, ROUTINE_RECONCILE_MS = 140, PDF_RECONCILE_MS = 320, MAX_MUTATIONS_PER_SCAN = 48;
   const AGENT_STATE_DEBOUNCE_MS = 180, MIN_BUSY_FOR_CHIME_MS = 1500, CONVERSATION_SWITCH_SETTLE_MS = 1100;
-  const ZEN_TOAST_DURATION_MS = 1800, NATIVE_CHIME_WINDOW_MS = 2800;
+  const ZEN_TOAST_DURATION_MS = 1800, NATIVE_CHIME_WINDOW_MS = 2800, SCROLL_YIELD_THROTTLE_MS = 80;
   const NATIVE_DONE_SOUND_RE = /(?:antigravity|jetski)CascadeDone\\.(?:mp3|wav|ogg|webm)/i;
   const NATIVE_APPROVAL_SOUND_RE = /(?:antigravity|jetski)ActionRequired\\.(?:mp3|wav|ogg|webm)/i;
   const CONVERSATION_NAV_SELECTOR =
@@ -272,15 +678,33 @@ ${compiledModules}
   const ATELIER_OWNED_SELECTOR =
     '[data-ag-atelier-owned="1"], #ag-atelier-browser-hole-svg, .at-popover, .at-settings-root, .at-effort-section, .at-ascii-layer, .at-ascii-scrim, .at-effort-backdrop, .at-zen-toast, .at-live-settings-slot';
   const MODEL_PANEL_HINT_SELECTOR =
-    '[data-testid="model-selector-panel"], [data-testid="model-picker-panel"], [role="listbox"][data-model-panel], [data-radix-popper-content-wrapper], [data-testid="model-selector-trigger"], [data-testid="model-picker-trigger"], [data-testid="model-selector-effort-group"], [data-testid="effort-group-row"], [data-effort-group]';
+    '[data-testid="model-selector-panel"], [data-testid="model-picker-panel"], [role="listbox"][data-model-panel], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper], [data-testid="model-selector-trigger"], [data-testid="model-picker-trigger"], [data-testid="model-selector-effort-group"], [data-testid="model-selector-effort-option"], [data-testid="effort-group-row"], [data-effort-group]';
+  const MESSAGE_CONTENT_SELECTOR =
+    '[data-testid="agent-response"], [data-testid="user-message-bubble"], [data-testid="cascade-system-message-toolbar"]';
+  const HEADER_HINT_SELECTOR =
+    '.at-topbar-right, [data-testid="pane-titlebar-toolbar"], [data-testid="title-menu-bar"]';
+  const BADGE_HINT_SELECTOR =
+    '[data-testid="model-selector-trigger"], [data-testid="model-picker-trigger"], .agy-composer-footer, [data-testid="composer-footer"], [data-testid="agent-input-footer"], [data-testid="agent-input-box"]';
+  const HOLE_NODE_SELECTOR =
+    '[data-browser-hole], [data-testid="builtin-browser-placeholder"], [data-testid="wcv-browser-proxy"], [data-wcv-proxy="true"], [data-side-panel-body]';
+  const SHELL_ROOT_SELECTOR =
+    '.agy-shell, [data-testid="agy-shell"], [data-testid="app-shell"], #root, #app';
   const HOST_PLATFORM = (() => {
     try {
       const p = (typeof navigator !== 'undefined' && (navigator.userAgentData?.platform || navigator.platform || navigator.userAgent)) || '';
       return /mac/i.test(p) ? 'macos' : /win/i.test(p) ? 'windows' : 'linux';
     } catch { return 'windows'; }
   })();
+  const isPlainBootConfig = (v) => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+    const proto = Object.getPrototypeOf(v);
+    return proto === Object.prototype || proto === null;
+  };
 
-  let currentConfig = sanitizeConfig(${CONFIG_PLACEHOLDER});
+  const embeddedConfig = sanitizeConfig(${CONFIG_PLACEHOLDER});
+  let currentConfig = isPlainBootConfig(window.__agAtelierBootConfig)
+    ? mergeConfig(embeddedConfig, window.__agAtelierBootConfig)
+    : embeddedConfig;
   let destroyed = false, zenHidden = false, zenToastEl = null, zenToastTimer = 0, zenToastRemoveTimer = 0;
   let hasInitializedAgentState = false, agentBusy = false, agentBusySince = 0, agentAwaitingApproval = false;
   let agentCheckTimer = 0, activeConversationKey = '', lastConversationViewEl = null, conversationSwitchUntil = 0;
@@ -310,6 +734,8 @@ ${compiledModules}
   let submenuGuardCleanup = null, hiddenNativeNodes = [];
   let cachedBadgeEl = null, lastSyncedBadgeText = '';
   let domObserver = null, reconcileTimer = 0, reconcileUrgent = false;
+  let dirtyBackdrop = true, dirtyHeader = true, dirtyModelPanel = true, dirtyBadge = true, dirtyHole = true, dirtyPdf = true;
+  let lastScrollYieldAt = -SCROLL_YIELD_THROTTLE_MS;
 
   let resourceObserver = null, lastNativeChimeKind = '', lastNativeChimeAt = 0;
   let lastAtelierChimeKind = '', lastAtelierChimeAt = 0;
@@ -328,7 +754,10 @@ ${compiledModules}
   const toggleListeners = (list, on) => {
     const m = on ? 'addEventListener' : 'removeEventListener';
     for (const [t, ev, fn, opt] of list) {
-      try { opt !== undefined ? t?.[m]?.(ev, fn, opt) : t?.[m]?.(ev, fn); } catch {}
+      try {
+        if (opt === undefined) t?.[m]?.(ev, fn);
+        else t?.[m]?.(ev, fn, on ? opt : (typeof opt === 'object' && opt !== null ? { capture: Boolean(opt.capture) } : opt));
+      } catch {}
     }
   };
   const mkOwned = (tag, cls, attrs) => {
@@ -970,7 +1399,7 @@ ${compiledModules}
     applyRootAttributes();
     syncSoundController();
     syncZenDomVisibility();
-    if (!zenHidden) reconcileDom();
+    if (!zenHidden) reconcileDom(true);
     if (!options.silent) showZenToast(zenHidden ? 'Atelier hidden · Alt+Shift+Z to restore' : 'Atelier restored');
     return zenHidden;
   }
@@ -1165,25 +1594,52 @@ ${compiledModules}
   function handleWindowBlur() { if (!destroyed) { windowBlurred = true; syncWindowBlurredAttr(); } }
   function handleWindowFocus() { if (!destroyed) { windowBlurred = false; syncWindowBlurredAttr(); } }
 
-  function reconcileDom() {
+  function markAllDirty() {
+    dirtyBackdrop = dirtyHeader = dirtyModelPanel = dirtyBadge = dirtyHole = dirtyPdf = true;
+  }
+
+  function hasAnyDirtyFlag() {
+    return dirtyBackdrop || dirtyHeader || dirtyModelPanel || dirtyBadge || dirtyHole || dirtyPdf;
+  }
+
+  function reconcileDom(full = false) {
     if (destroyed) return;
-    ensureStylesheet();
-    applyRootAttributes();
+    if (full) markAllDirty();
+    if (!cachedStyleEl?.isConnected) ensureStylesheet();
+    if (full) applyRootAttributes();
     if (zenHidden) {
-      syncZenDomVisibility();
+      if (full || hasAnyDirtyFlag()) {
+        syncZenDomVisibility();
+        dirtyBackdrop = dirtyHeader = dirtyModelPanel = dirtyBadge = dirtyHole = dirtyPdf = false;
+      }
     } else {
-      const pass = createPassCache();
-      ensureHoleBodyObserved();
-      ensureAsciiBackdrop(pass);
-      syncPdfViewerSafeMode();
-      syncBrowserHoleCutout();
-      ensureHeaderControls();
-      reconcileModelSelectorPanel();
-      syncTriggerEffortTheme(undefined, pass);
+      if (!asciiLayerEl?.isConnected || !asciiScrimEl?.isConnected) dirtyBackdrop = true;
+      if (!cachedSettingsRootEl?.isConnected || (injectedTopbarEl && !injectedTopbarEl.isConnected)) dirtyHeader = true;
+      if (mountedPanelEl && !mountedPanelEl.isConnected) dirtyModelPanel = true;
+      if (cachedBadgeEl && !cachedBadgeEl.isConnected) dirtyBadge = true;
+
+      const runBackdrop = dirtyBackdrop;
+      const runPdf = dirtyPdf;
+      const runHole = dirtyHole;
+      const runHeader = dirtyHeader;
+      const runModelPanel = dirtyModelPanel;
+      const runBadge = dirtyBadge;
+      dirtyBackdrop = dirtyPdf = dirtyHole = dirtyHeader = dirtyModelPanel = dirtyBadge = false;
+
+      const pass = (runBackdrop || runBadge) ? createPassCache() : null;
+      if (runBackdrop || runHole) ensureHoleBodyObserved();
+      if (runBackdrop) ensureAsciiBackdrop(pass);
+      if (runPdf) syncPdfViewerSafeMode();
+      if (runHole) syncBrowserHoleCutout();
+      if (runHeader) ensureHeaderControls();
+      if (runModelPanel) reconcileModelSelectorPanel();
+      if (runBadge) syncTriggerEffortTheme(undefined, pass);
     }
     if (!hasInitializedAgentState) evaluateAgentLifecycleState();
     else scheduleAgentStateCheck();
   }
+
+  function reconcileDomFull() { reconcileDom(true); }
 
   function scheduleReconcile(urgent) {
     if (destroyed || (reconcileTimer && reconcileUrgent)) return;
@@ -1192,8 +1648,16 @@ ${compiledModules}
     reconcileTimer = window.setTimeout(() => {
       reconcileTimer = 0;
       reconcileUrgent = false;
-      reconcileDom();
+      reconcileDom(false);
     }, urgent ? FAST_RECONCILE_MS : (pdfViewerActive ? PDF_RECONCILE_MS : ROUTINE_RECONCILE_MS));
+  }
+
+  function handleScrollYield() {
+    if (destroyed || zenHidden || pdfViewerActive || !asciiController?.notifyScroll) return;
+    const now = nowPerfMs();
+    if (now - lastScrollYieldAt < SCROLL_YIELD_THROTTLE_MS) return;
+    lastScrollYieldAt = now;
+    asciiController.notifyScroll();
   }
 
   function isAtelierOwnedNode(node) {
@@ -1330,6 +1794,7 @@ ${compiledModules}
     [document, 'keydown', handleAudioKeydown, true],
     [document, 'click', handleGlobalAstralClick, true],
     [document, 'visibilitychange', handleVisibilityChange],
+    [window, 'scroll', handleScrollYield, { capture: true, passive: true }],
     [window, 'blur', handleWindowBlur],
     [window, 'focus', handleWindowFocus],
     [window, 'popstate', handleConversationNavigation],
@@ -1344,12 +1809,14 @@ ${compiledModules}
     agentCheckTimer = clearTimer(agentCheckTimer);
     clearZenToast();
     reconcileUrgent = zenHidden = hasInitializedAgentState = agentBusy = agentAwaitingApproval = pdfViewerActive = false;
+    dirtyBackdrop = dirtyHeader = dirtyModelPanel = dirtyBadge = dirtyHole = dirtyPdf = false;
     agentBusySince = conversationSwitchUntil = 0;
+    lastScrollYieldAt = -SCROLL_YIELD_THROTTLE_MS;
     activeConversationKey = lastSyncedBadgeText = '';
     lastConversationViewEl = cachedStyleEl = cachedSettingsRootEl = cachedBadgeEl = activePdfRootEl = null;
 
     domObserver?.disconnect(); domObserver = null;
-    document.removeEventListener('DOMContentLoaded', reconcileDom);
+    document.removeEventListener('DOMContentLoaded', reconcileDomFull);
     toggleListeners(globalListeners, false);
     teardownNativeChimeSuppressor();
     teardownBrowserHoleTrackers();
@@ -1377,6 +1844,7 @@ ${compiledModules}
       root.style?.removeProperty?.('--at-msg-box-opacity');
     }
     if (window.__agAtelier === publicApi) delete window.__agAtelier;
+    delete window.__agAtelierBootConfig;
   }
 
   const publicApi = Object.freeze({
@@ -1397,50 +1865,126 @@ ${compiledModules}
   ensureStylesheet();
   applyRootAttributes();
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', reconcileDom, { once: true });
-  else reconcileDom();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', reconcileDomFull, { once: true });
+  else reconcileDom(true);
 
   if (typeof MutationObserver === 'function') {
-    const matchesPdfRoot = (n) => n?.nodeType === 1 && (n.matches?.(PDF_VIEWER_SELECTORS.root) || (n.childElementCount <= 16 && Boolean(n.querySelector?.(PDF_VIEWER_SELECTORS.root))));
+    const matchesSelectorOrSmallSubtree = (n, sel, maxChildren) =>
+      n?.nodeType === 1 && (n.matches?.(sel) || ((n.childElementCount || 0) <= maxChildren && Boolean(n.querySelector?.(sel))));
+    const matchesPdfRoot = (n) => matchesSelectorOrSmallSubtree(n, PDF_VIEWER_SELECTORS.root, 16);
+    const isMessageContentNode = (el) => Boolean(el && (el.matches?.(MESSAGE_CONTENT_SELECTOR) || el.closest?.(MESSAGE_CONTENT_SELECTOR)));
+    const isHeaderRelated = (el) => Boolean(el && (el.matches?.(HEADER_HINT_SELECTOR) || el.closest?.(HEADER_HINT_SELECTOR)));
+    const isBadgeRelated = (el) => Boolean(
+      el && (
+        el.matches?.(BADGE_HINT_SELECTOR) || el.closest?.(BADGE_HINT_SELECTOR) ||
+        (cachedBadgeEl && (el === cachedBadgeEl || el.contains?.(cachedBadgeEl)))
+      )
+    );
+    const isHoleRelated = (el) => Boolean(el && (el.matches?.(HOLE_NODE_SELECTOR) || el.closest?.(HOLE_NODE_SELECTOR)));
+    const isShellStructural = (el) => Boolean(
+      el && (el === document.documentElement || el === document.body || el.matches?.(SHELL_ROOT_SELECTOR))
+    );
+
     domObserver = new MutationObserver((mutations) => {
       if (destroyed) return;
-      let hasRelevant = false, isUrgent = false, hasBrowserHoleChange = false, hasPdfChange = false, sawPdfMutation = false;
+      let needsAgentCheck = false, isUrgent = false, hasBrowserHoleChange = false, hasPdfChange = false, sawPdfMutation = false;
+
       for (let i = 0, limit = Math.min(mutations.length, MAX_MUTATIONS_PER_SCAN); i < limit; i += 1) {
         const m = mutations[i];
         if (isMutationPurelyAtelierOwned(m)) continue;
         if (isInsidePdfViewer(m.target)) {
           sawPdfMutation = true;
-          if (!pdfViewerActive) hasPdfChange = true;
+          if (!pdfViewerActive) { dirtyPdf = true; hasPdfChange = true; }
           continue;
         }
-        hasRelevant = true;
+        needsAgentCheck = true;
+        const targetEl = m.target?.nodeType === 1 ? m.target : m.target?.parentElement;
+
+        // Fast path: pure agent/user message streaming never affects topbar, backdrop, hole, PDF, or model panel
+        if (isMessageContentNode(targetEl)) continue;
+
         if (m.type === 'attributes') {
-          if (HOLE_MUT_ATTRS.includes(m.attributeName)) hasBrowserHoleChange = true;
-          else if (m.attributeName === 'data-side-panel-open') hasPdfChange = true;
-        } else if (m.type === 'childList' && !hasPdfChange) {
-          for (let j = 0; j < m.addedNodes.length && j < 4; j += 1) {
-            if (matchesPdfRoot(m.addedNodes[j])) { hasPdfChange = true; break; }
+          if (HOLE_MUT_ATTRS.includes(m.attributeName)) {
+            dirtyHole = true; hasBrowserHoleChange = true;
+          } else if (m.attributeName === 'data-side-panel-open') {
+            dirtyPdf = true; hasPdfChange = true; dirtyHole = true;
+          } else if (isModelPanelRelated(targetEl)) {
+            dirtyModelPanel = true; dirtyBadge = true; isUrgent = true;
+          } else if (isBadgeRelated(targetEl)) {
+            dirtyBadge = true;
+          } else if (isHeaderRelated(targetEl)) {
+            dirtyHeader = true;
+          } else if (pdfViewerActive && (m.attributeName === 'hidden' || m.attributeName === 'class')) {
+            dirtyPdf = true;
+          } else if ((m.attributeName === 'data-state' || m.attributeName === 'data-open') && targetEl?.matches?.('[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"]')) {
+            dirtyModelPanel = true; isUrgent = true;
           }
-          if (!hasPdfChange && pdfViewerActive) {
-            if (!activePdfRootEl?.isConnected) hasPdfChange = true;
-            else {
-              for (let j = 0; j < m.removedNodes.length && j < 4; j += 1) {
-                const n = m.removedNodes[j];
-                if (n?.nodeType === 1 && (n.matches?.(PDF_VIEWER_SELECTORS.root) || n.contains?.(activePdfRootEl))) { hasPdfChange = true; break; }
+          continue;
+        }
+
+        // childList mutation outside message content
+        if (isModelPanelMutation(m)) {
+          dirtyModelPanel = true; dirtyBadge = true; isUrgent = true;
+        } else if (targetEl === document.body) {
+          dirtyModelPanel = true;
+        }
+
+        if (isShellStructural(targetEl)) {
+          dirtyBackdrop = true;
+          dirtyHeader = true;
+        } else if (isHeaderRelated(targetEl)) {
+          dirtyHeader = true;
+        }
+
+        if (isBadgeRelated(targetEl)) dirtyBadge = true;
+        if (lastHoleActive || isHoleRelated(targetEl)) dirtyHole = true;
+
+        const added = m.addedNodes;
+        for (let j = 0; j < added.length && j < 4; j += 1) {
+          const n = added[j];
+          if (n?.nodeType !== 1) continue;
+          if (!hasPdfChange && matchesPdfRoot(n)) { dirtyPdf = true; hasPdfChange = true; }
+          if (!dirtyHole && matchesSelectorOrSmallSubtree(n, HOLE_NODE_SELECTOR, 8)) { dirtyHole = true; hasBrowserHoleChange = true; }
+          if (!dirtyHeader && matchesSelectorOrSmallSubtree(n, HEADER_HINT_SELECTOR, 8)) dirtyHeader = true;
+          if (!dirtyBadge && matchesSelectorOrSmallSubtree(n, BADGE_HINT_SELECTOR, 8)) dirtyBadge = true;
+        }
+
+        const removed = m.removedNodes;
+        if (!hasPdfChange && pdfViewerActive) {
+          if (!activePdfRootEl?.isConnected) { dirtyPdf = true; hasPdfChange = true; }
+          else {
+            for (let j = 0; j < removed.length && j < 4; j += 1) {
+              const n = removed[j];
+              if (n?.nodeType === 1 && (n.matches?.(PDF_VIEWER_SELECTORS.root) || n.contains?.(activePdfRootEl))) {
+                dirtyPdf = true; hasPdfChange = true; break;
               }
             }
           }
         }
-        if (!isUrgent && isModelPanelMutation(m)) isUrgent = true;
-        if (isUrgent && hasBrowserHoleChange && hasPdfChange) break;
+        for (let j = 0; j < removed.length && j < 4; j += 1) {
+          const n = removed[j];
+          if (n?.nodeType !== 1) continue;
+          if (!dirtyHole && n.matches?.(HOLE_NODE_SELECTOR)) { dirtyHole = true; hasBrowserHoleChange = true; }
+          if (!dirtyHeader && n.matches?.(HEADER_HINT_SELECTOR)) dirtyHeader = true;
+          if (!dirtyBadge && (n.matches?.(BADGE_HINT_SELECTOR) || (cachedBadgeEl && n.contains?.(cachedBadgeEl)))) dirtyBadge = true;
+        }
       }
-      if (!hasRelevant && mutations.length > MAX_MUTATIONS_PER_SCAN) {
-        if (!pdfViewerActive) { hasPdfChange = true; if (!sawPdfMutation) hasRelevant = true; }
-        else if (!sawPdfMutation) hasRelevant = true;
+
+      if (mutations.length > MAX_MUTATIONS_PER_SCAN) {
+        if (!sawPdfMutation) {
+          markAllDirty();
+          needsAgentCheck = true;
+          if (!pdfViewerActive) hasPdfChange = true;
+        } else if (!pdfViewerActive) {
+          dirtyPdf = true;
+          hasPdfChange = true;
+        }
       }
-      if (hasPdfChange && !zenHidden) syncPdfViewerSafeMode();
-      if (hasBrowserHoleChange && !zenHidden) refreshHole(650);
-      if (hasRelevant) { scheduleReconcile(isUrgent); scheduleAgentStateCheck(); }
+
+      if (hasPdfChange && !zenHidden) { dirtyPdf = false; syncPdfViewerSafeMode(); }
+      if (hasBrowserHoleChange && !zenHidden) { dirtyHole = false; refreshHole(650); }
+      if (hasAnyDirtyFlag()) scheduleReconcile(isUrgent);
+      if (needsAgentCheck) scheduleAgentStateCheck();
     });
 
     const observeTarget = document.documentElement || document;
@@ -1459,6 +2003,14 @@ ${compiledModules}
 
   return { mounted: true, version: VERSION, config: { ...currentConfig } };
 })();`;
+
+  const compactedShell = compactJsModule(rawRuntimeShell, { compactGlslTemplates: false });
+  const cssJson = JSON.stringify(combinedCss);
+  const soundsJson = JSON.stringify(loadBundledSoundBank(rootDir));
+  const templateSource = compactedShell
+    .replace(MODULES_PLACEHOLDER, () => compiledModules)
+    .replace(CSS_PLACEHOLDER, () => cssJson)
+    .replace(SOUNDS_PLACEHOLDER, () => soundsJson);
 
   const placeholderIdx = templateSource.lastIndexOf(CONFIG_PLACEHOLDER);
   if (placeholderIdx === -1) throw new Error('Bundle template compiler could not locate initial config placeholder');

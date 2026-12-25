@@ -38,6 +38,17 @@ const MAX_ATLAS_DPR = 2;
 const RESIZE_DEBOUNCE_MS = 80;
 const ACTIVE_FPS = 24;
 const BLURRED_FPS = 3;
+const SCROLL_FPS = 8;
+const SCROLL_YIELD_MS = 180;
+const SOFTWARE_FBO_SCALE = 0.26;
+const SOFTWARE_RENDERER_RE = /swiftshader|llvmpipe|microsoft basic render|software adapter/i;
+const QUALITY_TIERS = Object.freeze([
+  Object.freeze({ name: 'high', fboScale: 0.42, fps: ACTIVE_FPS }),
+  Object.freeze({ name: 'balanced', fboScale: 0.32, fps: 20 }),
+  Object.freeze({ name: 'eco', fboScale: 0.24, fps: 14 })
+]);
+const TIER_DOWN_COOLDOWN_MS = 2500;
+const TIER_UP_COOLDOWN_MS = 8000;
 export const SCENE_CROSSFADE_MS = 320;
 
 // 24-slot 7-bit ASCII strip: 0..11 density ramp | 12..15 contours | 16..23 material accents
@@ -49,11 +60,14 @@ const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
 const NOOP_CONTROLLER = Object.freeze({
   setScene: noop, setOpacity: noop, setPalette: noop, setPaused: noop,
-  setStaticHold: noop, setReducedMotion: noop, prewarm: noop, prewarmScene: noop, refresh: noop, destroy: noop,
+  setStaticHold: noop, setReducedMotion: noop, prewarm: noop, prewarmScene: noop,
+  notifyScroll: noop, refresh: noop, destroy: noop,
   getDebugInfo: () => ({
     renderer: 'none', scene: 'off', paused: false, staticHold: false, reducedMotion: false,
     width: 0, height: 0, cols: 0, rows: 0, parallelCompile: false, targetFps: 0,
-    crossfading: false, crossfadeDurationMs: SCENE_CROSSFADE_MS
+    crossfading: false, crossfadeDurationMs: SCENE_CROSSFADE_MS,
+    fboScale: 0, fboW: 0, fboH: 0, avgFrameMs: 0, qualityTier: 'high',
+    softwareRenderer: false, scrollThrottled: false
   })
 });
 
@@ -914,6 +928,8 @@ const FRAG_DRAGON = GLSL_COMMON + `
 const vec2 SPIRE_C = vec2(-0.12, 6.30);
 const float DRAGON_ARC = 9.45;
 
+float sq(float x) { return x * x; }
+
 // Hoisted per-frame scalar globals (avoids D3D11 FXC register spilling)
 float gHeadAng;
 vec3 gHeadPos, gHeadFwd, gHeadRight, gHeadUp;
@@ -952,11 +968,20 @@ void initDragonInvariants(float t) {
   setLimbFrame(0.54, t, gLimbPos1, gLimbFwd1, gLimbRight1, gLimbUp1);
 }
 
+vec2 intersectBox(vec3 ro, vec3 invRd, vec3 bMin, vec3 bMax) {
+  vec3 t0 = (bMin - ro) * invRd, t1 = (bMax - ro) * invRd;
+  vec3 tSm = min(t0, t1), tBg = max(t0, t1);
+  return vec2(max(max(tSm.x, tSm.y), tSm.z), min(min(tBg.x, tBg.y), tBg.z));
+}
+
 float sdKarstSpire(vec3 p, vec2 c, float h, float rBase, float rTop, vec2 rotSeed) {
   float ty = clamp((p.y + 1.8) / (h + 1.8), 0.0, 1.0), oneMinus = max(1.0 - ty, 0.0);
   vec2 d = (p.xz - c) - rotSeed * ((ty * 0.16 + ty * ty * 0.14) * rBase);
-  float r = length(d), rBound = rBase * 1.56;
-  if (r > rBound + 1.8 && p.y < h + 1.4) return r - rBound;
+  float r = length(d), rBound = rBase * (0.28 + 1.28 * oneMinus);
+  if (r > rBound + 0.22 || p.y > h + 0.35) {
+    vec2 qb = vec2(r - rBound, p.y - h);
+    return length(max(qb, 0.0)) + min(max(qb.x, qb.y), 0.0);
+  }
   float axisCalm = smoothstep(0.03, 0.24, r);
   vec2 dir = d / max(r, 1e-4);
   float u0 = dir.x * rotSeed.x - dir.y * rotSeed.y, v0 = dir.x * rotSeed.y + dir.y * rotSeed.x;
@@ -965,10 +990,11 @@ float sdKarstSpire(vec3 p, vec2 c, float h, float rBase, float rTop, vec2 rotSee
   float u = uvR.x, v = uvR.y, c2 = u * u - v * v, s2 = 2.0 * u * v;
   float c4 = c2 * c2 - s2 * s2, c3 = u * (4.0 * u * u - 3.0), s3 = v * (3.0 - 4.0 * v * v);
   float bench = (0.068 * sin(ty * 19.0 + u0 * 2.0) + 0.028 * sin(ty * 38.0 - v0 * 1.6)) * oneMinus * axisCalm;
-  float rad = rBase * (pow(oneMinus, 1.24) * 1.12 + bench) + rTop * 0.02 * oneMinus;
-  rad += (0.34 * (1.0 - abs(c3)) + 0.25 * c4 + 0.20 * (abs(c2) - 0.5) + 0.15 * s3 - 0.08) * pow(oneMinus, 0.88) * 0.85 * rBase * axisCalm;
+  float sqOm = sqrt(oneMinus), p124 = oneMinus * sqrt(sqOm), p088 = mix(oneMinus, sqOm, 0.24);
+  float rad = rBase * (p124 * 1.12 + bench) + rTop * 0.02 * oneMinus;
+  rad += (0.34 * (1.0 - abs(c3)) + 0.25 * c4 + 0.20 * (abs(c2) - 0.5) + 0.15 * s3 - 0.08) * p088 * 0.85 * rBase * axisCalm;
   vec2 q2 = vec2(r - rad, p.y - h);
-  return (length(max(q2, 0.0)) + min(max(q2.x, q2.y), 0.0)) * 0.58;
+  return (length(max(q2, 0.0)) + min(max(q2.x, q2.y), 0.0)) * 0.66;
 }
 
 vec2 sdChineseHouseTier(vec3 p, vec3 pos, vec3 sz, vec2 yawCS, float flags) {
@@ -978,8 +1004,7 @@ vec2 sdChineseHouseTier(vec3 p, vec3 pos, vec3 sz, vec2 yawCS, float flags) {
   bool isBase = (flags > 0.5 && flags < 1.5) || (flags > 2.5), isOpenTing = (flags > 2.5);
   if (isBase) {
     float downY = clamp(-hp.y, 0.0, 0.34);
-    float dShelf = (sdBox(hp - vec3(0.0, -0.15, 0.10 + downY * 0.45), vec3(sz.x * (1.06 + downY * 1.15), 0.15, sz.z * (1.04 + downY * 0.65))) - 0.025) * 0.84;
-    res = vec2(dShelf, 1.0);
+    res = vec2((sdBox(hp - vec3(0.0, -0.15, 0.10 + downY * 0.45), vec3(sz.x * (1.06 + downY * 1.15), 0.15, sz.z * (1.04 + downY * 0.65))) - 0.025) * 0.84, 1.0);
   }
   if (isOpenTing) {
     vec3 colP = vec3(abs(hp.x) - sz.x * 0.84, hp.y - sz.y * 0.48, abs(hp.z) - sz.z * 0.82);
@@ -1038,52 +1063,6 @@ vec2 sdBridgeOrStair(vec3 p, vec3 a, vec3 b, float curveAmt, float w, bool isBri
   return vec2(min(dDeck, dCurb) * 0.82, 10.0);
 }
 
-vec2 evalDragonBody(vec3 q, float u, float t) {
-  vec3 dS, s0 = spineWithDerivLocal(u, t, dS);
-  u = clamp(u + clamp(dot(q - s0, dS) / max(dot(dS, dS), 1e-5), -0.056, 0.056), 0.0, 1.0);
-  s0 = spineWithDerivLocal(u, t, dS);
-  float uRef = clamp(u + clamp(dot(q - s0, dS) / max(dot(dS, dS), 1e-5), -0.024, 0.024), 0.0, 1.0);
-  s0 += dS * (uRef - u);
-  u = uRef;
-
-  vec3 T = normalize(-dS), U = normalize(vec3(0.0, 1.0, 0.0) - T * T.y), R = cross(U, T), rel = q - s0;
-  float lx = dot(rel, R), ly = dot(rel, U), lz = dot(rel, T);
-  float rBody = mix(0.152, 0.238, smoothstep(0.0, 0.12, u)) * mix(1.0, 0.16, smoothstep(0.30, 0.99, u)) * (1.0 + 0.036 * sin(u * 72.0));
-  vec2 res = vec2((length(vec3(lx * 1.06, ly * 0.94, lz)) - rBody) * 0.80, 2.0);
-
-  float finMask = smoothstep(0.015, 0.055, u) * smoothstep(0.94, 0.80, u);
-  if (finMask > 0.01) {
-    float scallop = 0.68 + 0.32 * abs(sin(u * 165.0));
-    float finMaxY = rBody * (0.96 + 0.30 * scallop * finMask);
-    float finW = 0.013 * smoothstep(0.015, 0.050, u) * mix(0.45, 1.0, finMask);
-    float dFin = (length(vec3(lx * 1.25, clamp(ly, rBody * 0.62, finMaxY) - ly, lz)) - finW) * 0.78;
-    if (dFin < res.x) res = vec2(dFin, (step(rBody * (0.90 + 0.22 * scallop * finMask), ly) > 0.5) ? 3.0 : 2.0);
-  }
-
-  float plumeEnv = smoothstep(0.85, 0.945, u) * smoothstep(1.0, 0.972, u);
-  if (plumeEnv > 0.01) {
-    float pH = (0.21 * plumeEnv) * (0.70 + 0.30 * sin(u * 175.0));
-    float dPlumeUp = length(vec3(lx * 1.55, clamp(ly, 0.0, pH) - ly, lz)) - (0.022 * plumeEnv + 0.010);
-    float dPlumeDn = length(vec3(lx * 1.55, clamp(ly, -pH * 0.75, 0.0) - ly, lz)) - (0.018 * plumeEnv + 0.009);
-    float dPlume = min(dPlumeUp, dPlumeDn) * 0.78;
-    if (dPlume < res.x) res = vec2(dPlume, (abs(ly) > pH * 0.52) ? 3.0 : 2.0);
-  }
-  return res;
-}
-
-vec2 evalDragonLimb(vec3 p, vec3 pos, vec3 rightV, vec3 upV, vec3 fwdV) {
-  vec3 dp = p - pos;
-  if (dot(dp, dp) > 0.92) return vec2(9.0, 2.0);
-  vec3 sp = vec3(abs(dot(dp, rightV)), dot(dp, upV), dot(dp, fwdV));
-  float dLimb = smin(smin(
-    sdCapsule(sp, vec3(0.15, -0.04, 0.04), vec3(0.27, -0.14, -0.22), 0.052),
-    sdCapsule(sp, vec3(0.27, -0.14, -0.22), vec3(0.30, -0.21, 0.06), 0.040), 0.042),
-    sdCapsule(sp, vec3(0.27, -0.14, -0.22), vec3(0.35, -0.09, -0.46), 0.025), 0.032) * 0.84;
-  vec3 cp = vec3(abs(sp.x - 0.31), sp.y + 0.21, sp.z - 0.05);
-  float dClaw = min(sdCapsule(cp, vec3(0.0), vec3(0.0, -0.02, 0.19), 0.020), sdCapsule(cp, vec3(0.0), vec3(0.09, -0.01, 0.15), 0.017)) * 0.84;
-  return (dClaw < dLimb) ? vec2(dClaw, 3.0) : vec2(dLimb, 2.0);
-}
-
 vec2 dragonCurveRY(float u, float t) {
   float a = gHeadAng - u * DRAGON_ARC;
   float r = mix(3.58, 4.40, u) + 0.24 * cos(a * 2.0 - 0.50) + 0.30 * sin(u * 18.5 - t * 1.85);
@@ -1094,66 +1073,88 @@ vec2 dragonCurveRY(float u, float t) {
 vec2 mapDragon(vec3 p, float t) {
   vec3 q = vec3(p.x - SPIRE_C.x, p.y, p.z - SPIRE_C.y);
   float rXZ = length(q.xz);
-  float dShell = length(vec2(max(abs(rXZ - 3.95) - 2.40, 0.0), max(abs(q.y - 7.05) - 3.45, 0.0)));
-  if (dShell > 0.16) return vec2(dShell + 0.08, 2.0);
+  float dShell = length(vec2(max(abs(rXZ - 3.95) - 2.35, 0.0), max(abs(q.y - 7.05) - 3.35, 0.0)));
+  if (dShell > 0.14) return vec2(dShell + 0.08, 2.0);
 
   float dPhi0 = mod(gHeadAng - safeAtan(q.z, q.x) + 0.45, TAU) - 0.45;
   float uA = clamp(dPhi0 / DRAGON_ARC, 0.0, 1.0), uB = clamp((dPhi0 + TAU) / DRAGON_ARC, 0.0, 1.0);
   vec2 ryA = dragonCurveRY(uA, t), ryB = dragonCurveRY(uB, t);
   float angErrA = (dPhi0 < 0.0) ? (ryA.x * dPhi0) : 0.0;
   float angErrB = (dPhi0 + TAU > DRAGON_ARC) ? (ryB.x * (dPhi0 + TAU - DRAGON_ARC)) : 0.0;
-  float dist2A = (rXZ - ryA.x) * (rXZ - ryA.x) + (q.y - ryA.y) * (q.y - ryA.y) + angErrA * angErrA;
-  float dist2B = (rXZ - ryB.x) * (rXZ - ryB.x) + (q.y - ryB.y) * (q.y - ryB.y) + angErrB * angErrB;
-  vec2 res = evalDragonBody(q, (dist2A <= dist2B) ? uA : uB, t);
+  float dist2A = sq(rXZ - ryA.x) + sq(q.y - ryA.y) + angErrA * angErrA;
+  float dist2B = sq(rXZ - ryB.x) + sq(q.y - ryB.y) + angErrB * angErrB;
+  float u = (dist2A <= dist2B) ? uA : uB;
+
+  vec3 dS, s0 = spineWithDerivLocal(u, t, dS);
+  float uRef = clamp(u + clamp(dot(q - s0, dS) / max(dot(dS, dS), 1e-5), -0.056, 0.056), 0.0, 1.0);
+  s0 += dS * (uRef - u);
+  u = uRef;
+
+  vec3 T = normalize(-dS), U = normalize(vec3(0.0, 1.0, 0.0) - T * T.y), R = cross(U, T), rel = q - s0;
+  float lx = dot(rel, R), ly = dot(rel, U), lz = dot(rel, T);
+  float rBody = mix(0.152, 0.238, smoothstep(0.0, 0.12, u)) * mix(1.0, 0.16, smoothstep(0.30, 0.99, u)) * (1.0 + 0.036 * sin(u * 72.0));
+  vec2 res = vec2((length(vec3(lx * 1.06, ly * 0.94, lz)) - rBody) * 0.84, 2.0);
+
+  float finMask = smoothstep(0.015, 0.055, u) * smoothstep(0.94, 0.80, u);
+  if (finMask > 0.01) {
+    float scallop = 0.68 + 0.32 * abs(sin(u * 165.0));
+    float finMaxY = rBody * (0.96 + 0.30 * scallop * finMask);
+    float dFin = (length(vec3(lx * 1.25, clamp(ly, rBody * 0.62, finMaxY) - ly, lz)) - 0.013 * mix(0.45, 1.0, finMask)) * 0.78;
+    if (dFin < res.x) res = vec2(dFin, (step(rBody * (0.90 + 0.22 * scallop * finMask), ly) > 0.5) ? 3.0 : 2.0);
+  }
+  float plumeEnv = smoothstep(0.85, 0.945, u) * smoothstep(1.0, 0.972, u);
+  if (plumeEnv > 0.01) {
+    float pH = (0.21 * plumeEnv) * (0.70 + 0.30 * sin(u * 175.0));
+    float dPlume = (length(vec3(lx * 1.55, clamp(ly, -pH * 0.75, pH) - ly, lz)) - (0.020 * plumeEnv + 0.010)) * 0.78;
+    if (dPlume < res.x) res = vec2(dPlume, (abs(ly) > pH * 0.52) ? 3.0 : 2.0);
+  }
 
   vec3 dl0 = p - gLimbPos0, dl1 = p - gLimbPos1;
   bool useL0 = dot(dl0, dl0) <= dot(dl1, dl1);
-  vec2 limb = evalDragonLimb(p, useL0 ? gLimbPos0 : gLimbPos1, useL0 ? gLimbRight0 : gLimbRight1, useL0 ? gLimbUp0 : gLimbUp1, useL0 ? gLimbFwd0 : gLimbFwd1);
-  if (limb.x < res.x) res = limb;
+  vec3 ldp = useL0 ? dl0 : dl1;
+  if (dot(ldp, ldp) < 0.88) {
+    vec3 spL = vec3(abs(dot(ldp, useL0 ? gLimbRight0 : gLimbRight1)), dot(ldp, useL0 ? gLimbUp0 : gLimbUp1), dot(ldp, useL0 ? gLimbFwd0 : gLimbFwd1));
+    float dLimb = smin(
+      sdCapsule(spL, vec3(0.15, -0.04, 0.04), vec3(0.27, -0.14, -0.22), 0.052),
+      sdCapsule(spL, vec3(0.27, -0.14, -0.22), vec3(0.30, -0.21, 0.06), 0.040), 0.042) * 0.84;
+    vec3 cp = vec3(abs(spL.x - 0.31), spL.y + 0.21, spL.z - 0.05);
+    float dClaw = sdCapsule(cp, vec3(0.0), vec3(0.03, -0.02, 0.18), 0.020) * 0.84;
+    if (dLimb < res.x) res = vec2(dLimb, 2.0);
+    if (dClaw < res.x) res = vec2(dClaw, 3.0);
+  }
 
   vec3 hd = p - gHeadPos;
-  if (dot(hd, hd) < 9.6) {
+  if (dot(hd, hd) < 9.2) {
     vec3 hp = vec3(dot(hd, gHeadRight), dot(hd, gHeadUp), dot(hd, gHeadFwd));
     float sx = abs(hp.x);
     vec3 sp = vec3(sx, hp.y, hp.z);
 
     float dSkull = sdEllipsoid(hp - vec3(0.0, 0.13, 0.06), vec3(0.28, 0.21, 0.44));
-    float dCheek = sdCapsule(sp, vec3(0.15, 0.02, 0.52), vec3(0.29, 0.05, -0.06), 0.088);
     float snT = clamp((hp.z - 0.16) / 1.56, 0.0, 1.0);
-    float snY = 0.092 - 0.024 * sin(snT * PI) + 0.048 * pow(snT, 3.0);
-    float snR = mix(0.168, 0.096, snT) + 0.028 * smoothstep(0.76, 1.0, snT);
-    float dSnout = (length(vec3(hp.x * 0.88, (hp.y - snY) * 1.28, hp.z - (0.16 + 1.56 * snT))) - snR) * 0.80;
-    float dNostril = sdEllipsoid(sp - vec3(0.088, 0.145, 1.62), vec3(0.058, 0.054, 0.085));
+    float snY = 0.092 - 0.024 * sin(snT * PI) + 0.048 * snT * snT * snT;
+    float dSnout = (length(vec3(hp.x * 0.88, (hp.y - snY) * 1.28, hp.z - (0.16 + 1.56 * snT))) - (mix(0.168, 0.096, snT) + 0.028 * smoothstep(0.76, 1.0, snT))) * 0.80;
     float jT = clamp((hp.z - 0.14) / 1.38, 0.0, 1.0);
-    float jY = mix(-0.075, -0.145, jT) + 0.032 * smoothstep(0.75, 1.0, jT);
-    float dJaw = (length(vec3(hp.x * 0.96, (hp.y - jY) * 1.35, hp.z - (0.14 + 1.38 * jT))) - mix(0.096, 0.052, jT)) * 0.82;
-    float dBrow = sdCapsule(sp, vec3(0.10, 0.25, 0.08), vec3(0.23, 0.285, 0.68), 0.060);
-
+    float dJaw = (length(vec3(hp.x * 0.96, (hp.y - (mix(-0.075, -0.145, jT) + 0.032 * smoothstep(0.75, 1.0, jT))) * 1.35, hp.z - (0.14 + 1.38 * jT))) - mix(0.096, 0.052, jT)) * 0.82;
+    float dBrow = sdCapsule(sp, vec3(0.10, 0.25, 0.08), vec3(0.23, 0.285, 0.68), 0.062);
     float mT = clamp((-0.02 - hp.z) / 1.32, 0.0, 1.0), maneWave = 0.042 * sin(hp.z * 4.4 + t * 3.2) * mT;
-    float dManeCrown = (length(vec3(hp.x, hp.y - (0.22 + 0.03 * mT + maneWave), hp.z - (-0.02 - 1.32 * mT))) - mix(0.072, 0.015, mT)) * 0.82;
-    float dManeSide  = (length(vec3(sx - (0.20 + 0.06 * mT), hp.y - (0.07 - 0.03 * mT - maneWave * 0.8), hp.z - (-0.02 - 1.18 * mT))) - mix(0.060, 0.014, mT)) * 0.82;
-    float dManeRuff  = (length(vec3(sx - (0.17 + 0.05 * mT), hp.y - (-0.04 - 0.04 * mT + maneWave * 0.6), hp.z - (0.04 - 0.94 * mT))) - mix(0.048, 0.012, mT)) * 0.82;
-    float dMane = smin(smin(dManeCrown, dManeSide, 0.060), dManeRuff, 0.050);
-
-    float dHeadJade = smin(smin(smin(dSkull, smin(smin(dSnout, dNostril, 0.040), dCheek, 0.072), 0.078), dBrow, 0.050), smin(dJaw, dMane, 0.060), 0.045) * 0.84;
+    float dMane = min(
+      length(vec3(hp.x, hp.y - (0.22 + 0.03 * mT + maneWave), hp.z - (-0.02 - 1.32 * mT))) - mix(0.072, 0.015, mT),
+      length(vec3(sx - (0.20 + 0.06 * mT), hp.y - (0.06 - 0.03 * mT - maneWave * 0.8), hp.z - (-0.02 - 1.18 * mT))) - mix(0.062, 0.014, mT)) * 0.82;
+    float dHeadJade = smin(smin(smin(dSkull, dSnout, 0.078), dBrow, 0.052), smin(dJaw, dMane, 0.060), 0.048) * 0.84;
     if (dHeadJade < res.x + 0.15) {
       float mHead = smin(res.x, dHeadJade, 0.11);
       res = (dHeadJade < res.x) ? vec2(mHead, 2.0) : vec2(mHead, res.y);
     }
 
     float az = clamp(-0.04 - hp.z, 0.0, 1.62), aN = az * 0.617;
-    float antX = 0.11 + 0.25 * aN - 0.035 * sin(aN * 3.2), antY = 0.21 + 0.11 * sin(aN * 2.0) + 0.07 * aN;
-    float dAntCurve = (length(vec3(sx - antX, hp.y - antY, hp.z - (-0.04 - az))) - mix(0.025, 0.010, aN)) * 0.78;
-    float dTine1 = sdCapsule(sp, vec3(0.20, 0.28, -0.56), vec3(0.31, 0.39, -1.04), 0.012);
-    float dTine2 = sdCapsule(sp, vec3(0.27, 0.32, -0.98), vec3(0.37, 0.42, -1.46), 0.010);
-
+    float dAnt = min(
+      (length(vec3(sx - (0.11 + 0.25 * aN - 0.035 * sin(aN * 3.2)), hp.y - (0.21 + 0.11 * sin(aN * 2.0) + 0.07 * aN), hp.z - (-0.04 - az))) - mix(0.025, 0.010, aN)) * 0.78,
+      sdCapsule(sp, vec3(0.20, 0.28, -0.56), vec3(0.32, 0.40, -1.16), 0.012));
     float wz = clamp(1.50 - hp.z, 0.0, 2.65), wNorm = wz * 0.377, wFlare = smoothstep(0.0, 0.22, wNorm);
-    float wX = 0.12 + 0.36 * wFlare + 0.50 * wNorm + 0.14 * sin(wz * 2.2 - t * 2.7) * wFlare;
-    float wY = 0.04 - 0.20 * wFlare - 0.06 * wz + 0.11 * sin(wz * 2.0 - t * 2.9 + 0.6) * wFlare;
-    float dWhisker = (length(vec3(sx - wX, hp.y - wY, hp.z - (1.50 - wz))) - mix(0.017, 0.008, wNorm)) * 0.70;
-    float bT = clamp((0.88 - hp.z) / 0.88, 0.0, 1.0);
-    float dBeard = (length(vec3(hp.x, hp.y - (-0.155 - 0.14 * bT), hp.z - (0.88 - 0.88 * bT))) - mix(0.022, 0.008, bT)) * 0.80;
-    float dHeadGold = min(min(dAntCurve, min(dTine1, dTine2)), min(dWhisker, dBeard)) * 0.84;
+    float dWhisker = (length(vec3(sx - (0.12 + 0.36 * wFlare + 0.50 * wNorm + 0.14 * sin(wz * 2.2 - t * 2.7) * wFlare),
+                                  hp.y - (0.04 - 0.20 * wFlare - 0.06 * wz + 0.11 * sin(wz * 2.0 - t * 2.9 + 0.6) * wFlare),
+                                  hp.z - (1.50 - wz))) - mix(0.017, 0.008, wNorm)) * 0.72;
+    float dHeadGold = min(dAnt, dWhisker) * 0.84;
     if (dHeadGold < res.x) res = vec2(dHeadGold, 3.0);
 
     float dEye = sdEllipsoid(sp - vec3(0.205, 0.165, 0.56), vec3(0.058, 0.062, 0.095));
@@ -1162,7 +1163,7 @@ vec2 mapDragon(vec3 p, float t) {
   return res;
 }
 
-// 11 Huangshan Karst Spires, 18 House/Pagoda Tiers, 20 Bridge/Stair Spans
+// 11 Huangshan Karst Spires; 18 Houses spatially bucketed (Left 0..5, Center 6..15 sorted by Y, Right 16..17); 20 Spans
 const vec4 SPIRE_CH[11] = vec4[11](
   vec4(-0.12, 6.30, 10.95, 3.45), vec4(-2.02, 5.68, 8.05, 2.02), vec4(2.10, 5.55, 6.55, 2.06),
   vec4(1.42, 6.65, 9.55, 1.75),   vec4(0.08, 4.38, 3.65, 1.96),  vec4(-7.35, 8.25, 10.25, 3.48),
@@ -1177,19 +1178,19 @@ const vec4 SPIRE_RS[11] = vec4[11](
 );
 const vec4 HOUSE_POS_F[18] = vec4[18](
   vec4(-4.76, 1.50, 4.18, 3.0), vec4(-5.62, 2.00, 4.74, 1.0), vec4(-4.96, 2.50, 4.66, 1.0),
-  vec4(-4.78, 3.50, 4.94, 1.0), vec4(-5.58, 4.50, 5.58, 1.0), vec4(-2.58, 2.00, 4.24, 3.0),
-  vec4( 0.12, 1.50, 3.30, 1.0), vec4(-0.15, 2.50, 3.56, 3.0), vec4(-2.18, 3.50, 4.28, 1.0),
-  vec4( 0.45, 3.50, 4.38, 1.0), vec4( 1.98, 4.00, 4.74, 1.0), vec4(-0.82, 4.50, 5.64, 3.0),
-  vec4(-1.98, 5.50, 4.90, 1.0), vec4( 5.92, 3.50, 5.18, 1.0), vec4( 5.42, 4.50, 5.70, 3.0),
-  vec4(-5.58, 5.00, 5.58, 2.0), vec4(-1.98, 6.00, 4.90, 0.0), vec4(-1.98, 6.50, 4.90, 2.0)
+  vec4(-4.78, 3.50, 4.94, 1.0), vec4(-5.58, 4.50, 5.58, 1.0), vec4(-5.58, 5.00, 5.58, 2.0),
+  vec4( 0.12, 1.50, 3.30, 1.0), vec4(-2.58, 2.00, 4.24, 3.0), vec4(-0.15, 2.50, 3.56, 3.0),
+  vec4(-2.18, 3.50, 4.28, 1.0), vec4( 0.45, 3.50, 4.38, 1.0), vec4( 1.98, 4.00, 4.74, 1.0),
+  vec4(-0.82, 4.50, 5.64, 3.0), vec4(-1.98, 5.50, 4.90, 1.0), vec4(-1.98, 6.00, 4.90, 0.0),
+  vec4(-1.98, 6.50, 4.90, 2.0), vec4( 5.92, 3.50, 5.18, 1.0), vec4( 5.42, 4.50, 5.70, 3.0)
 );
 const vec4 HOUSE_SZ_YAW[18] = vec4[18](
   vec4(0.30, 0.28, 0.28,  0.14), vec4(0.36, 0.27, 0.26,  0.12), vec4(0.44, 0.29, 0.28, -0.18),
-  vec4(0.46, 0.31, 0.30,  0.22), vec4(0.35, 0.30, 0.34,  0.10), vec4(0.30, 0.28, 0.28, -0.16),
-  vec4(0.40, 0.30, 0.28,  0.08), vec4(0.31, 0.29, 0.29, -0.12), vec4(0.38, 0.29, 0.28, -0.20),
-  vec4(0.46, 0.31, 0.29,  0.18), vec4(0.45, 0.32, 0.30,  0.22), vec4(0.32, 0.29, 0.30, -0.15),
-  vec4(0.38, 0.32, 0.37,  0.10), vec4(0.38, 0.28, 0.27, -0.18), vec4(0.34, 0.30, 0.32, -0.22),
-  vec4(0.25, 0.26, 0.25,  0.10), vec4(0.29, 0.28, 0.28,  0.10), vec4(0.21, 0.24, 0.21,  0.10)
+  vec4(0.46, 0.31, 0.30,  0.22), vec4(0.35, 0.30, 0.34,  0.10), vec4(0.25, 0.26, 0.25,  0.10),
+  vec4(0.40, 0.30, 0.28,  0.08), vec4(0.30, 0.28, 0.28, -0.16), vec4(0.31, 0.29, 0.29, -0.12),
+  vec4(0.38, 0.29, 0.28, -0.20), vec4(0.46, 0.31, 0.29,  0.18), vec4(0.45, 0.32, 0.30,  0.22),
+  vec4(0.32, 0.29, 0.30, -0.15), vec4(0.38, 0.32, 0.37,  0.10), vec4(0.29, 0.28, 0.28,  0.10),
+  vec4(0.21, 0.24, 0.21,  0.10), vec4(0.38, 0.28, 0.27, -0.18), vec4(0.34, 0.30, 0.32, -0.22)
 );
 const vec4 SPAN_A[20] = vec4[20](
   vec4(-4.38, 3.50, 4.92, 0.40), vec4(-4.48, 1.54, 4.18, 0.32), vec4( 2.38, 4.00, 4.72, 0.48), vec4(-4.76, 1.50, 4.16, 0.16),
@@ -1206,81 +1207,57 @@ const vec4 SPAN_B[20] = vec4[20](
   vec4(-1.46, 5.00, 5.14, 0.072), vec4(-1.98, 5.50, 4.86, 0.076), vec4(-1.46, 5.00, 5.14, 0.074), vec4( 5.42, 4.50, 5.60, 0.074)
 );
 
-vec2 mapScene(vec3 p) {
-  float t = uTime;
+// Pure Huangshan mountain spires + valley ground SDF (decoupled from village & dragon for peak GPU occupancy)
+float mapMountains(vec3 p) {
   int z0 = loopZero();
-  vec2 res = vec2((p.y + 1.85 - vnoise2(p.xz * 0.22) * 0.45) * 0.85, 1.0);
-
+  float d = (p.y + 1.85 - vnoise2(p.xz * 0.22) * 0.45) * 0.85;
   vec2 dc = p.xz - SPIRE_C;
   bool inCenter = dot(dc, dc) < 27.5, rightSpur = dc.x >= 0.0, rightSide = p.x >= 0.0;
   float dCenter = inCenter ? 99.0 : max(length(dc) - 4.55, 0.14), dFlank = 99.0;
-  int kStart = inCenter ? 0 : 3, flankOff = rightSide ? 5 : 2;
+  int kStart = inCenter ? 0 : 3, kEnd = (abs(p.x) < 1.85) ? 3 : 6, flankOff = rightSide ? 5 : 2;
   for (int k = z0; k < 6; k++) {
-    if (k < kStart) continue;
+    if (k < kStart || k >= kEnd) continue;
     int idx = (k == 0) ? 0 : (k == 1) ? (rightSpur ? 2 : 1) : (k == 2) ? ((p.y > 4.65 || p.z > 5.85) ? 3 : 4) : (k + flankOff);
     vec4 ch = SPIRE_CH[idx], rs = SPIRE_RS[idx];
     float dK = sdKarstSpire(p, ch.xy, ch.z, ch.w, rs.x, rs.yz);
     if (k < 3) dCenter = (k == 0) ? dK : smin(dCenter, dK, 0.46);
     else dFlank = (k == 3) ? dK : smin(dFlank, dK, 0.38);
   }
-  float dMtns = min(dCenter, dFlank);
-  if (dMtns < res.x) res = vec2(dMtns, 1.0);
+  return min(d, min(dCenter, dFlank));
+}
 
-  vec3 pineAnchor = inCenter ? (rightSpur ? vec3(2.55, 4.85, 5.25) : vec3(-2.86, 4.65, 5.65))
-                             : (rightSide ? vec3(5.18, 5.25, 6.10) : vec3(-5.05, 4.95, 6.10));
-  vec3 pineP = p - pineAnchor;
-  if (dot(pineP, pineP) < 1.85) {
-    pineP.x *= inCenter ? (rightSpur ? 1.0 : -1.0) : (rightSide ? -1.0 : 1.0);
-    float dTrunk = smin(smin(
-      sdCapsule(pineP, vec3(-0.72, -0.26, 0.08), vec3(0.10, 0.04, 0.02), 0.072),
-      sdCapsule(pineP, vec3( 0.10,  0.04, 0.02), vec3(0.46, 0.17, -0.03), 0.050), 0.045),
-      sdCapsule(pineP, vec3( 0.04,  0.02, 0.02), vec3(0.32, -0.09, 0.04), 0.040), 0.035);
-    float jag = 0.038 * abs(sin(pineP.x * 23.0 + pineP.y * 14.0)) - 0.022 * cos(pineP.x * 31.0 - pineP.z * 19.0);
-    float dCanopy = (min(min(
-      sdEllipsoid(pineP - vec3(0.48,  0.19, -0.03), vec3(0.24, 0.068, 0.18)),
-      sdEllipsoid(pineP - vec3(0.22,  0.28,  0.04), vec3(0.19, 0.060, 0.15))),
-      sdEllipsoid(pineP - vec3(0.36, -0.08,  0.05), vec3(0.18, 0.054, 0.14))) + jag) * 0.80;
-    if (dTrunk * 0.84 < res.x) res = vec2(dTrunk * 0.84, 9.0);
-    if (dCanopy < res.x) res = vec2(dCanopy, 5.0);
+// Per-ray candidate-culled village SDF: evaluates ONLY the 1-3 houses & 1-2 spans whose bounds the ray actually pierces
+vec2 mapVillageSubset(vec3 p, ivec3 hIds, int hCnt, ivec2 sIds, int sCnt) {
+  int z0 = loopZero();
+  vec2 res = vec2(99.0, 1.0);
+  for (int i = z0; i < 3; i++) {
+    if (i >= hCnt) break;
+    int idx = (i == 0) ? hIds.x : ((i == 1) ? hIds.y : hIds.z);
+    vec4 hpF = HOUSE_POS_F[idx], hsY = HOUSE_SZ_YAW[idx];
+    vec2 dh = sdChineseHouseTier(p, hpF.xyz, hsY.xyz, vec2(sqrt(1.0 - hsY.w * hsY.w), hsY.w), hpF.w);
+    if (dh.x < res.x) res = dh;
   }
-
-  if (p.y > 0.15 && p.y < 7.65 && abs(p.x) < 7.6 && p.z > 2.1 && p.z < 7.2) {
-    for (int idx = z0; idx < 38; idx++) {
-      if (idx < 18) {
-        vec4 hpF = HOUSE_POS_F[idx];
-        if (abs(p.x - hpF.x) > 0.92 || abs(p.z - hpF.z) > 0.92 || p.y < hpF.y - 0.44 || p.y > hpF.y + 1.05) continue;
-        vec4 hsY = HOUSE_SZ_YAW[idx];
-        vec2 dh = sdChineseHouseTier(p, hpF.xyz, hsY.xyz, vec2(sqrt(1.0 - hsY.w * hsY.w), hsY.w), hpF.w);
-        if (dh.x < res.x) res = dh;
-      } else {
-        int si = idx - 18;
-        vec4 sA = SPAN_A[si], sB = SPAN_B[si];
-        bool isBr = (si < 3);
-        vec3 bMin = min(sA.xyz, sB.xyz) - vec3(0.34, 0.24, isBr ? 0.34 : 0.38);
-        vec3 bMax = max(sA.xyz, sB.xyz) + vec3(0.34, isBr ? 0.82 : 0.22, 0.34);
-        if (any(lessThan(p, bMin)) || any(greaterThan(p, bMax))) continue;
-        vec2 dSp = sdBridgeOrStair(p, sA.xyz, sB.xyz, sA.w, sB.w, isBr);
-        if (dSp.x < res.x) res = dSp;
-      }
-    }
+  for (int i = z0; i < 2; i++) {
+    if (i >= sCnt) break;
+    int si = (i == 0) ? sIds.x : sIds.y;
+    vec4 sA = SPAN_A[si], sB = SPAN_B[si];
+    vec2 dSp = sdBridgeOrStair(p, sA.xyz, sB.xyz, sA.w, sB.w, si < 3);
+    if (dSp.x < res.x) res = dSp;
   }
-
-  vec2 drg = mapDragon(p, t);
-  return (drg.x < res.x) ? drg : res;
+  return res;
 }
 
 vec3 evalDaylightBackdrop(vec3 rd, float t, out float bgDens, out float bgDist, out float bgMat, out vec3 bgViewN) {
   int z0 = loopZero();
   float h = clamp(rd.y, 0.0, 1.0);
-  vec3 col = mix(vec3(0.815, 0.885, 0.880), vec3(0.565, 0.695, 0.705), smoothstep(0.0, 0.25, h));
-  col = mix(col, vec3(0.345, 0.495, 0.525), smoothstep(0.20, 0.68, h));
+  vec3 col = mix(mix(vec3(0.815, 0.885, 0.880), vec3(0.565, 0.695, 0.705), smoothstep(0.0, 0.25, h)), vec3(0.345, 0.495, 0.525), smoothstep(0.20, 0.68, h));
 
   float cloudMask = 0.0;
   if (rd.y > 0.005) {
     vec2 cUv = rd.xz / max(rd.y + 0.22, 0.13) * vec2(0.55, 0.95) + vec2(-t * 0.022, t * 0.006);
-    float rawC = fbm2(cUv) * 0.68 + vnoise2(cUv * 2.4 + vec2(3.7, 1.9)) * 0.32;
-    float hiScarf = exp(-pow((rd.y - 0.34 - 0.03 * sin(rd.x * 3.0 - t * 0.08)) * 7.5, 2.0));
-    float midScarfBg = exp(-pow((rd.y - 0.21 + 0.025 * cos(rd.x * 2.5 + t * 0.07)) * 8.0, 2.0));
+    float rawC = vnoise2(cUv) * 0.62 + vnoise2(cUv * 2.2 + vec2(3.7, 1.9)) * 0.38;
+    float hiScarf = exp(-sq((rd.y - 0.34 - 0.03 * sin(rd.x * 3.0 - t * 0.08)) * 7.5));
+    float midScarfBg = exp(-sq((rd.y - 0.21 + 0.025 * cos(rd.x * 2.5 + t * 0.07)) * 8.0));
     cloudMask = clamp(smoothstep(0.42, 0.76, rawC) * smoothstep(0.01, 0.14, rd.y) * smoothstep(0.74, 0.24, rd.y) * 0.65
                     + smoothstep(0.32, 0.68, rawC) * (hiScarf * 0.86 + midScarfBg * 0.72), 0.0, 1.0);
     col = mix(col, mix(vec3(0.72, 0.83, 0.84), vec3(0.93, 0.97, 0.96), smoothstep(0.34, 0.76, rawC)), cloudMask * 0.84);
@@ -1295,14 +1272,16 @@ vec3 evalDaylightBackdrop(vec3 rd, float t, out float bgDens, out float bgDist, 
   float az = safeAtan(rd.x, max(rd.z, 0.08)), centerDip = 1.0 - 0.34 * exp(-az * az * 7.5);
   for (int L = z0; L < 3; L++) {
     float lf = float(L), freq = 2.9 + lf * 0.9, ph = (L == 0) ? 0.45 : (L == 1) ? -1.50 : 2.10;
-    float peakY = ((0.07 - lf * 0.05) + (0.198 - lf * 0.020) * pow(1.0 - abs(sin(az * freq + ph)), 1.95 + lf * 0.12)
-                + (0.112 - lf * 0.017) * pow(1.0 - abs(cos(az * freq * 2.04 - 1.1 + lf * 0.7)), 2.3 + lf * 0.1)
+    float r1 = max(1.0 - abs(sin(az * freq + ph)), 0.0);
+    float r2 = max(1.0 - abs(cos(az * freq * 2.04 - 1.1 + lf * 0.7)), 0.0);
+    float peakY = ((0.07 - lf * 0.05) + (0.198 - lf * 0.020) * (r1 * r1)
+                + (0.112 - lf * 0.017) * (r2 * r2 * sqrt(r2))
                 + (vnoise2(vec2(az * (14.0 + lf * 4.0), 2.3 + lf * 4.5)) - 0.5) * (0.042 - lf * 0.006))
                 * max(centerDip, 0.48 - lf * 0.05);
     if (rd.y < peakY) {
       float ridgeTex = vnoise2(vec2(az * (20.0 + lf * 5.0), rd.y * 28.0));
       float valleyMist = smoothstep(peakY - 0.01, -0.06 - lf * 0.02, rd.y);
-      float peakMistBand = exp(-pow((rd.y - (peakY - 0.035)) * 26.0, 2.0)) * smoothstep(0.32, 0.70, vnoise2(vec2(az * 7.5 - t * 0.08, lf * 3.1)));
+      float peakMistBand = exp(-sq((rd.y - (peakY - 0.035)) * 26.0)) * smoothstep(0.32, 0.70, vnoise2(vec2(az * 7.5 - t * 0.08, lf * 3.1)));
       vec3 mtnC = mix(mix(vec3(0.46, 0.61, 0.63), vec3(0.15, 0.31, 0.34), lf * 0.5),
                       mix(vec3(0.60, 0.73, 0.74), vec3(0.27, 0.44, 0.46), lf * 0.5), ridgeTex * 0.55 + 0.22);
       vec3 cMist = mix(vec3(0.79, 0.88, 0.88), vec3(0.74, 0.84, 0.85), lf * 0.5);
@@ -1324,28 +1303,118 @@ void main() {
   vec3 ro = vec3(0.0, 2.80, -9.60);
   mat3 cam;
   vec3 rd = camRay(ro, vec3(0.0, 4.18, 6.20), uv, 1.38, cam);
+  vec3 invRd = 1.0 / (rd + step(abs(rd), vec3(1e-5)) * 1e-5);
 
-  // Single-call-site unified raymarch (<=56 steps) + 4-tap tetrahedral normal
-  float dist = 0.0, maxDist = 33.5, matId = 0.0;
+  vec2 tWorld = intersectBox(ro, invRd, vec3(-13.8, -2.5, 0.8), vec3(13.8, 11.4, 14.2));
+  vec2 tVil = intersectBox(ro, invRd, vec3(-7.4, 0.4, 2.3), vec3(7.4, 7.65, 6.8));
+  vec2 tDrg = intersectBox(ro, invRd, vec3(-6.2, 4.5, 0.8), vec3(6.0, 9.8, 12.0));
+
+  float dist = 33.5, matId = 0.0;
   vec3 hitP = ro, nAcc = vec3(0.0);
-  int phase = 0;
-  for (int i = z0; i < 60; i++) {
-    vec3 e = (phase == 0) ? vec3(0.0) : tetDir(phase - 1);
-    vec3 sp = (phase == 0) ? (ro + rd * dist) : (hitP + e * 0.015);
-    vec2 h = mapScene(sp);
-    if (phase == 0) {
-      if (h.x < 0.011 + dist * 0.0009) { matId = h.y; hitP = sp; phase = 1; }
-      else { dist += h.x; if (dist > maxDist || i >= 55) break; }
-    } else {
-      nAcc += e * h.x;
-      if (++phase > 4) break;
+
+  // Pass 1: Pure 3D raymarched Huangshan karst spires (zero village/dragon register footprint)
+  if (tWorld.x <= tWorld.y && tWorld.y > 0.0) {
+    float tCur = max(tWorld.x, 6.2), tMax = min(tWorld.y, 30.0);
+    int phase = 0;
+    for (int i = z0; i < 34; i++) {
+      vec3 e = (phase == 0) ? vec3(0.0) : tetDir(phase - 1);
+      vec3 sp = (phase == 0) ? (ro + rd * tCur) : (hitP + e * 0.015);
+      float h = mapMountains(sp);
+      if (phase == 0) {
+        if (h < 0.014 + tCur * 0.0012) { dist = tCur; matId = 1.0; hitP = sp; phase = 1; }
+        else { tCur += h; if (tCur > tMax || i >= 29) break; }
+      } else {
+        nAcc += e * h;
+        if (++phase > 4) break;
+      }
     }
+  }
+
+  // Pass 2: Ray-culled 3D cliffside village (exact SDFs, evaluated ONLY on ~15% of rays piercing an item bound)
+  float vilEnd = min(tVil.y, dist + 0.08);
+  if (tVil.x <= vilEnd && vilEnd > 0.0) {
+    ivec3 hIds = ivec3(-1);
+    ivec2 sIds = ivec2(-1);
+    int hCnt = 0, sCnt = 0;
+    float tVMin = 99.0, tVMax = 0.0;
+    for (int idx = z0; idx < 18; idx++) {
+      vec3 hc = HOUSE_POS_F[idx].xyz + vec3(0.0, 0.28, 0.0);
+      vec3 oc = hc - ro;
+      float tc = dot(oc, rd);
+      vec3 perp = oc - rd * tc;
+      if (dot(perp, perp) < 1.32 && tc - 1.15 < dist + 0.05 && tc + 1.15 > 0.0) {
+        if (hCnt == 0) hIds.x = idx; else if (hCnt == 1) hIds.y = idx; else hIds.z = idx;
+        if (hCnt < 3) hCnt++;
+        tVMin = min(tVMin, tc - 1.15);
+        tVMax = max(tVMax, tc + 1.15);
+      }
+    }
+    for (int si = z0; si < 20; si++) {
+      vec4 sA = SPAN_A[si], sB = SPAN_B[si];
+      bool isBr = (si < 3);
+      vec3 ba = sB.xyz - sA.xyz, oa = ro - sA.xyz;
+      float aa = dot(ba, ba), br = dot(ba, rd);
+      float hS = clamp((dot(oa, ba) - br * dot(oa, rd)) / max(aa - br * br, 1e-5), 0.0, 1.0);
+      vec3 cp = sA.xyz + ba * hS;
+      if (isBr) cp.y += 4.0 * hS * (1.0 - hS) * sA.w;
+      float tc = dot(cp - ro, rd);
+      vec3 perp = ro + rd * tc - cp;
+      float rSp = isBr ? 0.56 : 0.44;
+      if (dot(perp, perp) < rSp * rSp && tc - rSp < dist + 0.05 && tc + rSp > 0.0) {
+        if (sCnt == 0) sIds.x = si; else sIds.y = si;
+        if (sCnt < 2) sCnt++;
+        tVMin = min(tVMin, tc - rSp);
+        tVMax = max(tVMax, tc + rSp);
+      }
+    }
+    float tEnd = min(tVMax, dist + 0.02);
+    if ((hCnt > 0 || sCnt > 0) && tVMin <= tEnd) {
+      float tCur = max(tVMin, 6.2);
+      int phase = 0;
+      vec3 vHitP = ro, vNAcc = vec3(0.0);
+      float vMat = 0.0;
+      for (int i = z0; i < 22; i++) {
+        vec3 e = (phase == 0) ? vec3(0.0) : tetDir(phase - 1);
+        vec3 sp = (phase == 0) ? (ro + rd * tCur) : (vHitP + e * 0.012);
+        vec2 h = mapVillageSubset(sp, hIds, hCnt, sIds, sCnt);
+        if (phase == 0) {
+          if (h.x < 0.011 + tCur * 0.0009) { vMat = h.y; vHitP = sp; phase = 1; }
+          else { tCur += h.x; if (tCur > tEnd || i >= 17) break; }
+        } else {
+          vNAcc += e * h.x;
+          if (++phase > 4) break;
+        }
+      }
+      if (vMat > 0.5 && tCur < dist) { dist = tCur; matId = vMat; hitP = vHitP; nAcc = vNAcc; }
+    }
+  }
+
+  // Pass 3: Coiled 3D jade dragon (clipped cleanly at terrain/village hitDist for exact 3D spire occlusion)
+  float drgEnd = min(tDrg.y, dist);
+  if (tDrg.x <= drgEnd && drgEnd > 0.0) {
+    float tCur = max(tDrg.x, 6.2);
+    int phase = 0;
+    vec3 dHitP = ro, dNAcc = vec3(0.0);
+    float dMat = 0.0;
+    for (int i = z0; i < 28; i++) {
+      vec3 e = (phase == 0) ? vec3(0.0) : tetDir(phase - 1);
+      vec3 sp = (phase == 0) ? (ro + rd * tCur) : (dHitP + e * 0.014);
+      vec2 h = mapDragon(sp, t);
+      if (phase == 0) {
+        if (h.x < 0.012 + tCur * 0.0010) { dMat = h.y; dHitP = sp; phase = 1; }
+        else { tCur += h.x; if (tCur > drgEnd || i >= 23) break; }
+      } else {
+        dNAcc += e * h.x;
+        if (++phase > 4) break;
+      }
+    }
+    if (dMat > 0.5) { dist = tCur; matId = dMat; hitP = dHitP; nAcc = dNAcc; }
   }
 
   vec3 viewN = vec3(0.0, 0.0, 1.0), col = vec3(0.0);
   float metaDist = 62.0, metaMat = 0.0, asciiDens = 0.05;
   vec3 skyKey = normalize(vec3(-0.42, 0.84, -0.34)), skyRim = normalize(vec3(0.45, 0.68, 0.58));
-  float hitDist = (matId > 0.5) ? dist : maxDist;
+  float hitDist = (matId > 0.5) ? dist : 33.5;
   bool isDragonHit = (matId > 1.5 && matId < 4.5), isArchHit = (matId > 5.5);
 
   if (matId > 0.5) {
@@ -1353,10 +1422,12 @@ void main() {
     float rockStrata = 0.5, rockGrain = 0.5, cliffCrevice = 0.5;
     if (matId < 1.5) {
       vec2 vUvR = vec2(p.x * 1.55 + p.z * 1.15, p.y * 0.48), hUvR = vec2(p.x * 0.90 - p.z * 0.70, p.y * 2.85 + p.x * 0.25);
-      float vVeins = fbm2(vUvR), hLedge = fbm2(hUvR), fineCrag = vnoise2(vec2(p.x * 4.4 + p.z * 3.1, p.y * 2.2));
-      float bx = (vnoise2(vUvR * 2.8 + vec2(0.12, 0.0)) - vnoise2(vUvR * 2.8)) * 2.05
-               + (vnoise2(vec2(p.x * 5.2, p.y * 1.8) + vec2(0.10, 0.0)) - vnoise2(vec2(p.x * 5.2, p.y * 1.8))) * 1.05;
-      float by = (vnoise2(hUvR * 2.8 + vec2(0.0, 0.12)) - vnoise2(hUvR * 2.8)) * 2.25;
+      float vBase = vnoise2(vUvR), vHi = vnoise2(vUvR * 2.6 + vec2(1.7, 3.1));
+      float hBase = vnoise2(hUvR), hHi = vnoise2(hUvR * 2.5 + vec2(4.2, 0.8));
+      float vVeins = vBase * 0.65 + vHi * 0.35, hLedge = hBase * 0.65 + hHi * 0.35;
+      float fineCrag = vnoise2(vec2(p.x * 4.4 + p.z * 3.1, p.y * 2.2));
+      float bx = (vnoise2(vUvR * 2.6 + vec2(1.82, 3.1)) - vHi) * 2.45;
+      float by = (vnoise2(hUvR * 2.5 + vec2(4.2, 0.92)) - hHi) * 2.25;
       n = normalize(n - vec3(bx, by, bx * 0.72));
       rockStrata = hLedge * 0.52 + vVeins * 0.48;
       rockGrain = smoothstep(0.16, 0.80, vVeins * 0.54 + hLedge * 0.28 + fineCrag * 0.18);
@@ -1366,10 +1437,12 @@ void main() {
     viewN = n * cam; metaDist = dist;
     float diff = clamp(dot(n, skyKey), 0.0, 1.0), rimDiff = clamp(dot(n, skyRim), 0.0, 1.0);
     float skyDiff = clamp(n.y * 0.5 + 0.5, 0.0, 1.0), mistBounce = clamp(-n.y * 0.5 + 0.5, 0.0, 1.0);
-    float fresnel = fresnelPow(n, rd, 2.2);
+    float om = clamp(1.0 - max(dot(n, -rd), 0.0), 0.0, 1.0), fresnel = om * om * mix(1.0, sqrt(om), 0.4);
+    float nh = max(dot(n, normalize(skyKey - rd)), 0.0), s2 = nh * nh, s4 = s2 * s2, s8 = s4 * s4, s16 = s8 * s8, spec32 = s16 * s16;
 
     if (matId < 1.5) {
-      float moss = smoothstep(0.18, 0.60, n.y) * smoothstep(0.24, 0.66, fbm2(p.xz * 1.75 + vec2(p.y * 0.36)) + 0.16) * smoothstep(9.8, 7.2, p.y);
+      float mossN = vnoise2(p.xz * 1.75 + vec2(p.y * 0.36));
+      float moss = smoothstep(0.18, 0.60, n.y) * smoothstep(0.24, 0.66, mossN + 0.16) * smoothstep(9.8, 7.2, p.y);
       float cliffPine = smoothstep(0.34, 0.70, n.y) * smoothstep(0.36, 0.74, vnoise2(p.xz * 3.8)) * smoothstep(0.8, 2.8, p.y);
       float streak = smoothstep(0.16, 0.78, vnoise2(vec2(p.x * 3.2 + p.z * 2.3, p.y * 0.34)));
       vec3 albedo = mix(mix(vec3(0.038, 0.088, 0.118), vec3(0.155, 0.270, 0.298), rockGrain * 0.82 + 0.10),
@@ -1379,15 +1452,15 @@ void main() {
       vec3 lit = albedo * (vec3(0.42, 0.56, 0.59) * skyDiff + vec3(0.92, 0.98, 0.97) * diff * 0.92)
                + vec3(0.48, 0.68, 0.70) * mistBounce * 0.16 + vec3(0.68, 0.86, 0.88) * fresnel * (0.18 + 0.28 * rimDiff);
 
-      float summitWisp = exp(-pow((p.y - 7.75 - 0.45 * sin(p.x * 0.35 - t * 0.14)) * 0.72, 2.0))
+      float summitWisp = exp(-sq((p.y - 7.75 - 0.45 * sin(p.x * 0.35 - t * 0.14)) * 0.72))
                        * smoothstep(0.32, 0.72, vnoise2(vec2(p.x * 0.55 - t * 0.11, p.y * 0.75 + p.z * 0.35)));
       lit = mix(lit, vec3(0.79, 0.88, 0.89), summitWisp * 0.46);
 
       float wfWave = 0.048 * sin(p.y * 2.1 + p.z * 0.7);
-      float wf1 = (exp(-pow((p.x - 2.12 + wfWave) * 14.0, 2.0)) + 0.65 * exp(-pow((p.x - 2.30 - wfWave * 0.7) * 18.0, 2.0)))
+      float wf1 = (exp(-sq((p.x - 2.12 + wfWave) * 14.0)) + 0.65 * exp(-sq((p.x - 2.30 - wfWave * 0.7) * 18.0)))
                 * smoothstep(3.98, 3.65, p.y) * smoothstep(0.45, 1.85, p.y) * step(p.z, 5.6);
-      float wf2 = exp(-pow((p.x - 7.05 + wfWave) * 12.5, 2.0)) * smoothstep(6.25, 5.75, p.y) * smoothstep(0.55, 2.0, p.y) * step(p.z, 8.2);
-      float wf3 = exp(-pow((p.x + 5.32 - wfWave) * 13.5, 2.0)) * smoothstep(3.45, 3.10, p.y) * smoothstep(0.45, 1.75, p.y) * step(p.z, 5.6);
+      float wf2 = exp(-sq((p.x - 7.05 + wfWave) * 12.5)) * smoothstep(6.25, 5.75, p.y) * smoothstep(0.55, 2.0, p.y) * step(p.z, 8.2);
+      float wf3 = exp(-sq((p.x + 5.32 - wfWave) * 13.5)) * smoothstep(3.45, 3.10, p.y) * smoothstep(0.45, 1.75, p.y) * step(p.z, 5.6);
       float wfMask = clamp((wf1 + wf2 + wf3) * smoothstep(0.64, 0.06, geoN.y), 0.0, 1.0);
       if (wfMask > 0.02) {
         float streakFlow = 0.50 + 0.50 * vnoise2(vec2(p.x * 28.0, p.y * 2.8 + t * 3.9));
@@ -1414,22 +1487,19 @@ void main() {
         float browHi = smoothstep(0.13, 0.02, length(vec2(abs(hpS.x) - 0.19, hpS.y - 0.28))) * smoothstep(0.05, 0.72, hpS.z);
         headJade = mix(headJade, vec3(0.36, 0.94, 0.68), clamp(bridgeHi * 0.58 + browHi * 0.52, 0.0, 0.76));
         vec3 eyeOff = vec3(abs(hpS.x) - 0.205, hpS.y - 0.165, hpS.z - 0.56);
-        vec3 nostOff = vec3(abs(hpS.x) - 0.095, hpS.y - 0.145, hpS.z - 1.66);
         float mouthCrease = smoothstep(0.38, 0.72, hpS.z) * smoothstep(0.055, 0.0, abs(hpS.y + 0.028));
-        headJade *= 1.0 - clamp(exp(-dot(eyeOff, eyeOff) * 32.0) * 0.74 + mouthCrease * 0.72 + exp(-dot(nostOff, nostOff) * 140.0) * 0.64, 0.0, 0.82);
+        headJade *= 1.0 - clamp(exp(-dot(eyeOff, eyeOff) * 32.0) * 0.74 + mouthCrease * 0.72, 0.0, 0.82);
         scaleCol = mix(scaleCol, mix(headJade, vec3(0.012, 0.22, 0.16), smoothstep(0.05, -0.22, hpS.z) * 0.52), headMask);
       }
 
       vec3 albedo = mix(scaleCol, bellyCol, belly * (0.82 - 0.42 * headMask));
-      float spec = pow(max(dot(n, normalize(skyKey - rd)), 0.0), 32.0);
       vec3 lit = albedo * (vec3(0.40, 0.58, 0.56) * skyDiff + vec3(0.94, 0.99, 0.98) * diff * 0.94 + vec3(0.45, 0.66, 0.64) * mistBounce * 0.62)
-               + vec3(0.42, 0.96, 0.76) * spec * (0.52 + 0.36 * scales) + vec3(0.36, 0.92, 0.80) * fresnel * (0.20 + 0.26 * rimDiff);
+               + vec3(0.42, 0.96, 0.76) * spec32 * (0.52 + 0.36 * scales) + vec3(0.36, 0.92, 0.80) * fresnel * (0.20 + 0.26 * rimDiff);
       col = mix(mix(lit, vec3(0.010, 0.17, 0.13), fresnel * 0.20), vec3(0.70, 0.82, 0.83), expFog(dist, 12.6, 0.050) * 0.54);
       metaMat = 0.75;
       asciiDens = clamp(0.40 + (1.0 - diff) * 0.22 + (1.0 - scaleGroove) * 0.16 + fresnel * 0.14 - belly * 0.12, 0.32, 0.84);
     } else if (matId < 3.5) {
-      float spec = pow(max(dot(n, normalize(skyKey - rd)), 0.0), 34.0);
-      vec3 lit = mix(mix(vec3(0.35, 0.23, 0.05), vec3(0.84, 0.64, 0.20), 0.34 + 0.66 * diff) + vec3(1.00, 0.92, 0.55) * spec * 0.64, vec3(0.28, 0.18, 0.03), fresnel * 0.22);
+      vec3 lit = mix(mix(vec3(0.35, 0.23, 0.05), vec3(0.84, 0.64, 0.20), 0.34 + 0.66 * diff) + vec3(1.00, 0.92, 0.55) * (spec32 * s2) * 0.64, vec3(0.28, 0.18, 0.03), fresnel * 0.22);
       col = mix(lit, vec3(0.77, 0.85, 0.81), expFog(dist, 13.5, 0.036) * 0.32);
       metaMat = 0.75; asciiDens = clamp(0.50 + (1.0 - diff) * 0.20 + fresnel * 0.14, 0.42, 0.84);
     } else if (matId < 4.5) {
@@ -1439,26 +1509,19 @@ void main() {
       vec3 irisCol = mix(vec3(1.00, 0.90, 0.36), vec3(0.86, 0.44, 0.06), smoothstep(0.022, 0.084, length(eLocal)));
       col = mix(vec3(0.05, 0.04, 0.02), irisCol, slit) + vec3(0.95, 0.98, 0.92) * smoothstep(0.026, 0.007, length(eLocal - vec2(0.020))) * 0.55;
       metaMat = 1.0; asciiDens = 0.92;
-    } else if (matId < 5.5) {
-      float needles = vnoise2(p.xy * 7.5 + vec2(p.z * 4.5));
-      vec3 lit = mix(vec3(0.026, 0.135, 0.082), vec3(0.115, 0.350, 0.205), diff * 0.60 + needles * 0.40) * (0.58 + 0.46 * skyDiff) + vec3(0.38, 0.58, 0.48) * fresnel * 0.16;
-      col = mix(lit, vec3(0.75, 0.85, 0.83), expFog(dist, 14.0, 0.044) * 0.58);
-      metaMat = 0.75; asciiDens = clamp(0.42 + (1.0 - diff) * 0.24 + needles * 0.14, 0.34, 0.78);
     } else if (matId < 6.5) {
       float mortar = 0.72 + 0.28 * smoothstep(0.04, 0.14, fract(p.y * 9.5)) * smoothstep(0.04, 0.12, fract((p.x + p.z) * 5.4 + floor(p.y * 9.5) * 0.5));
       vec3 stoneCol = mix(vec3(0.28, 0.36, 0.35), vec3(0.58, 0.64, 0.61), vnoise2(p.xy * 4.6 + vec2(p.z * 2.4)) * 0.65 + 0.25) * mortar;
-      stoneCol = mix(stoneCol, vec3(0.12, 0.28, 0.20), smoothstep(0.30, 0.72, vnoise2(p.xz * 3.4)) * smoothstep(0.35, -0.35, n.y) * 0.48);
       col = mix(stoneCol * (0.56 + 0.54 * diff + 0.18 * skyDiff), vec3(0.75, 0.85, 0.83), expFog(dist, 14.8, 0.042) * 0.56);
       metaMat = 0.50; asciiDens = clamp(0.34 + (1.0 - diff) * 0.22 + (1.0 - mortar) * 0.14, 0.24, 0.74);
     } else if (matId < 7.5) {
       float hy = fract(p.y * 2.0) * 0.50, bayPhase = abs(fract((p.x + p.z) * 3.6) - 0.5);
       float timber = smoothstep(0.075, 0.135, bayPhase) * smoothstep(0.036, 0.058, hy) * smoothstep(0.265, 0.220, hy);
-      float mullion = 0.48 + 0.52 * smoothstep(0.025, 0.065, abs(fract((p.x + p.z) * 10.8) - 0.5));
       float isWin = smoothstep(0.19, 0.12, bayPhase) * smoothstep(0.095, 0.125, hy) * smoothstep(0.205, 0.175, hy) * step(abs(n.y), 0.42);
-      vec3 plaster = vec3(0.64, 0.63, 0.58) * (0.90 + 0.10 * vnoise2(p.xy * 6.0 + p.z * 3.0)) * (0.60 + 0.42 * diff) * mix(0.44, 0.98, smoothstep(0.255, 0.155, hy));
+      vec3 plaster = vec3(0.64, 0.63, 0.58) * (0.60 + 0.42 * diff) * mix(0.44, 0.98, smoothstep(0.255, 0.155, hy));
       vec3 lit = mix(vec3(0.16, 0.095, 0.065) * (0.52 + 0.46 * diff), plaster, timber);
       float winHalo = smoothstep(0.26, 0.10, bayPhase) * smoothstep(0.06, 0.14, hy) * smoothstep(0.24, 0.16, hy) * step(abs(n.y), 0.42);
-      lit = mix(lit + vec3(0.24, 0.15, 0.04) * winHalo * 0.65, vec3(1.00, 0.74, 0.28) * (0.76 + 0.28 * mullion), isWin * 0.86);
+      lit = mix(lit + vec3(0.24, 0.15, 0.04) * winHalo * 0.65, vec3(1.00, 0.74, 0.28) * 0.96, isWin * 0.86);
       col = mix(lit, vec3(0.70, 0.82, 0.83), expFog(dist, 14.4, 0.044) * (isWin > 0.35 ? 0.18 : 0.56));
       metaMat = (isWin > 0.48) ? 1.0 : 0.75; asciiDens = clamp(0.32 + (1.0 - timber) * 0.24 + isWin * 0.24, 0.22, 0.78);
     } else if (matId < 8.5) {
@@ -1467,47 +1530,44 @@ void main() {
       col = mix(lit, vec3(0.75, 0.85, 0.83), expFog(dist, 14.8, 0.040) * 0.50);
       metaMat = 0.50; asciiDens = clamp(0.48 + (1.0 - diff) * 0.24, 0.38, 0.82);
     } else if (matId < 9.5) {
-      bool isPineBark = (p.y > 4.60 && abs(p.x) > 2.35 && abs(p.x) < 5.45);
-      vec3 woodBase = isPineBark ? mix(vec3(0.11, 0.08, 0.06), vec3(0.24, 0.18, 0.13), 0.35 + 0.65 * diff)
-                                 : mix(vec3(0.22, 0.10, 0.08), vec3(0.44, 0.17, 0.13), 0.36 + 0.64 * diff);
-      float bridgeLamp = isPineBark ? 0.0 : smoothstep(0.04, 0.01, abs(fract(p.x * 0.85) - 0.5)) * step(0.45, n.y) * step(p.y, 4.8);
+      vec3 woodBase = mix(vec3(0.24, 0.10, 0.08), vec3(0.48, 0.17, 0.13), 0.36 + 0.64 * diff);
+      float bridgeLamp = smoothstep(0.04, 0.01, abs(fract(p.x * 0.85) - 0.5)) * step(0.45, n.y) * step(p.y, 4.8);
       col = mix(mix(woodBase, vec3(0.95, 0.74, 0.34), bridgeLamp * 0.68), vec3(0.76, 0.85, 0.83), expFog(dist, 14.8, 0.038) * 0.46);
       metaMat = 0.75; asciiDens = clamp(0.48 + (1.0 - diff) * 0.22, 0.38, 0.80);
     } else {
-      float isTread = smoothstep(0.28, 0.44, fract(p.y * 16.0)), rockTex = vnoise2(p.xz * 5.2 + p.y * 2.1);
-      vec3 stepCol = mix(vec3(0.14, 0.22, 0.21), mix(vec3(0.32, 0.41, 0.38), vec3(0.46, 0.54, 0.50), rockTex), isTread);
-      stepCol = mix(stepCol, vec3(0.10, 0.28, 0.19), smoothstep(0.35, 0.75, rockTex) * 0.34);
+      float isTread = smoothstep(0.28, 0.44, fract(p.y * 16.0));
+      vec3 stepCol = mix(vec3(0.14, 0.22, 0.21), vec3(0.38, 0.47, 0.44), isTread);
       float lanternSpot = smoothstep(0.045, 0.012, abs(fract(p.y * 1.20) - 0.5)) * smoothstep(0.11, 0.025, abs(fract(p.x * 1.15) - 0.5)) * step(n.y, 0.45);
-      vec3 lit = mix(stepCol * (0.56 + 0.52 * diff + 0.18 * skyDiff), vec3(0.94, 0.74, 0.34), lanternSpot * 0.68);
-      col = mix(lit, vec3(0.75, 0.85, 0.83), expFog(dist, 14.8, 0.044) * 0.54);
+      col = mix(mix(stepCol * (0.56 + 0.52 * diff + 0.18 * skyDiff), vec3(0.94, 0.74, 0.34), lanternSpot * 0.68), vec3(0.75, 0.85, 0.83), expFog(dist, 14.8, 0.044) * 0.54);
       metaMat = 0.50; asciiDens = clamp(0.32 + (1.0 - isTread) * 0.22 + (1.0 - diff) * 0.18, 0.24, 0.74);
     }
   } else {
     col = evalDaylightBackdrop(rd, t, asciiDens, metaDist, metaMat, viewN);
   }
 
+  // 6-step volumetric mist using fast layered 2D cloud noise (same physical collars & veil)
   float mistEnd = min(hitDist, 28.0), mistStart = 3.4;
   if (mistEnd > mistStart) {
-    float stepLen = (mistEnd - mistStart) / 10.0, trans = 1.0;
+    float stepLen = (mistEnd - mistStart) / 6.0, trans = 1.0;
     vec3 mistAcc = vec3(0.0);
-    for (int i = z0; i < 10; i++) {
+    for (int i = z0; i < 6; i++) {
       vec3 vp = ro + rd * (mistStart + (float(i) + 0.5) * stepLen);
       if (vp.y < 10.9) {
         float lowSea = smoothstep(2.18 + 0.48 * sin(vp.x * 0.26 + vp.z * 0.18 - t * 0.14), -0.30, vp.y) * 1.65;
         float centerPart = 0.36 + 0.64 * smoothstep(2.2, 5.4, length(vp.xz - vec2(-0.1, 4.4)));
         float scarfMod = smoothstep(0.22, 0.86, 0.5 + 0.5 * cos(vp.x * 0.28 + vp.z * 0.18 - t * 0.15));
-        float midScarf = exp(-pow((vp.y - (3.35 + 0.55 * sin(vp.x * 0.24 - vp.z * 0.16 + t * 0.12))) * 1.28, 2.0)) * scarfMod * centerPart * 1.02;
+        float midScarf = exp(-sq((vp.y - (3.35 + 0.55 * sin(vp.x * 0.24 - vp.z * 0.16 + t * 0.12))) * 1.28)) * scarfMod * centerPart * 1.02;
 
         vec2 dP0 = vp.xz - vec2(-0.12, 5.80), dPL = vp.xz - vec2(-7.35, 7.90), dPR = vp.xz - vec2(7.35, 7.60);
         float nearPeak = max(exp(-dot(dP0, dP0) * 0.036), max(exp(-dot(dPL, dPL) * 0.032), exp(-dot(dPR, dPR) * 0.034)));
         float wispMod1 = smoothstep(0.16, 0.82, 0.5 + 0.5 * sin(vp.x * 0.34 - vp.z * 0.18 - t * 0.14));
         float wispMod2 = smoothstep(0.20, 0.84, 0.5 + 0.5 * cos(vp.x * 0.38 + vp.z * 0.22 + t * 0.12));
-        float collar1 = exp(-pow((vp.y - (7.05 + 0.38 * sin(vp.x * 0.26 + vp.z * 0.16 - t * 0.13))) * 1.95, 2.0)) * (0.48 + 1.95 * nearPeak) * (0.40 + 0.80 * wispMod1);
-        float collar2 = exp(-pow((vp.y - (8.95 + 0.34 * cos(vp.x * 0.30 - vp.z * 0.18 + t * 0.11))) * 2.15, 2.0)) * (0.50 + 2.05 * nearPeak) * (0.38 + 0.84 * wispMod2);
+        float collar1 = exp(-sq((vp.y - (7.05 + 0.38 * sin(vp.x * 0.26 + vp.z * 0.16 - t * 0.13))) * 1.95)) * (0.48 + 1.95 * nearPeak) * (0.40 + 0.80 * wispMod1);
+        float collar2 = exp(-sq((vp.y - (8.95 + 0.34 * cos(vp.x * 0.30 - vp.z * 0.18 + t * 0.11))) * 2.15)) * (0.50 + 2.05 * nearPeak) * (0.38 + 0.84 * wispMod2);
         float summitMist = (collar1 * 2.15 + collar2 * 2.25) * smoothstep(0.4, 3.2, vp.z);
 
         vec3 mp = vp * vec3(0.14, 0.72, 0.16) + vec3(-t * 0.14, 0.0, t * 0.04);
-        float cn = vnoise3(mp) * 0.62 + vnoise2(mp.xz * 2.35 + vec2(mp.y * 1.45, 4.3)) * 0.38;
+        float cn = vnoise2(mp.xz + vec2(mp.y * 0.75, -mp.y * 0.45)) * 0.64 + vnoise2(mp.xz * 2.25 + vec2(mp.y * 1.45, 4.3)) * 0.36;
         float dens = smoothstep(0.34, 0.72, cn) * (lowSea + midScarf) + smoothstep(0.36, 0.68, cn) * summitMist;
         if (dens > 0.008) {
           float isHi = smoothstep(5.4, 7.2, vp.y);
@@ -1556,158 +1616,81 @@ void main() {
 const FRAG_KYOTO = GLSL_COMMON + `
 const float ALLEY_W = 2.65;
 
+float sq(float x) { return x * x; }
 float bar(float x, float w0, float w1) { return 1.0 - smoothstep(w0, w1, abs(x)); }
 float bayRoofH(float bayId, float side) { return 4.30 + 0.78 * hash12(vec2(bayId * 1.7 + 2.0, side * 3.1)); }
 
-float tileLayer(float x, float z, float sx, float sz, float g0, float g1, float seedOff, out float tone) {
-  float row = floor(z * sz), colI = x * sx + mod(row, 2.0) * 0.5;
-  vec2 tile = fract(vec2(colI, z * sz));
-  tone = hash12(vec2(floor(colI) + seedOff, row));
-  return 1.0 - smoothstep(g0, g1, min(min(tile.x, 1.0 - tile.x), min(tile.y, 1.0 - tile.y)));
-}
+// Immediate constant tables (icb) for 4 neon signs & 3 rain depth layers
+const vec4 NEON_RECT[4] = vec4[4](
+  vec4(4.25, -1.0, 0.58, 1.06), vec4(5.85,  1.0, 0.58, 1.06),
+  vec4(8.75, -1.0, 0.48, 0.84), vec4(10.90, 1.0, 0.48, 0.84)
+);
+const vec4 NEON_META[4] = vec4[4](
+  vec4(2.58, -1.48, 1.6, 10.5), vec4(2.50,  1.42, 2.2, 12.2),
+  vec4(2.34, -1.55, 4.5, 14.0), vec4(2.26,  1.52, 6.5, 15.5)
+);
+const vec4 NEON_COL[4] = vec4[4](
+  vec4(1.28, 0.22, 0.56, 1.05), vec4(0.14, 1.06, 1.16, 1.00),
+  vec4(1.24, 0.42, 0.16, 0.54), vec4(0.66, 0.40, 1.22, 0.46)
+);
+const vec4 RAIN_CFG[3] = vec4[3](
+  vec4(44.0, 7.6, 2.9, 0.38), vec4(26.0, 5.0, 4.3, 0.66), vec4(15.0, 3.3, 5.8, 0.82)
+);
 
-float kyotoRoofMask(vec2 p, vec2 c, float halfW, float ridgeH, float lift, out float tileShade) {
-  float dx = p.x - c.x, u = abs(dx) / max(halfW, 1e-4);
-  float sori = lift * pow(clamp(u, 0.0, 1.05), 2.35);
-  float topY = c.y + ridgeH * (1.0 - smoothstep(0.0, 1.0, u)) + sori * 0.65, botY = c.y - 0.009 + sori;
-  float m = step(u, 1.05) * smoothstep(botY - 0.0035, botY + 0.0018, p.y) * smoothstep(topY + 0.0035, topY - 0.0025, p.y);
-  tileShade = mix(0.32, 0.96, 0.5 + 0.5 * sin(dx * 190.0)) * mix(0.68, 1.18, clamp((p.y - botY) / max(topY - botY, 0.004), 0.0, 1.0));
-  return m;
-}
-
-float neonKanjiGlyph(vec2 cellUv, float style) {
-  vec2 q = cellUv - 0.5;
-  float hTop = bar(q.y - 0.25, 0.035, 0.095) * bar(q.x, 0.28, 0.36);
-  float hMid = bar(q.y + 0.01, 0.035, 0.090) * bar(q.x, 0.22, 0.30);
-  float hBot = bar(q.y + 0.27, 0.035, 0.095) * bar(q.x, 0.30, 0.38);
-  float vCtr = bar(q.x, 0.035, 0.095) * bar(q.y, 0.28, 0.36);
-  float boxL = bar(abs(q.x) - 0.23, 0.030, 0.085) * bar(q.y, 0.20, 0.28);
-  float diag = bar(q.x * 0.85 + q.y * 0.65, 0.035, 0.095) * (1.0 - smoothstep(0.24, 0.34, length(q)));
-  float g0 = max(max(hTop, hBot), max(vCtr, hMid));
-  float g1 = max(max(hTop, hBot), max(boxL, hMid));
-  float g2 = max(max(hTop, vCtr), max(diag, hBot * 0.85));
-  return (style < 0.5) ? g0 : ((style < 1.5) ? g1 : g2);
-}
-
-vec3 evalNeonBladeSign(vec2 uvL, float signSeed, vec3 neonCol, float t, out float mask, out float densOut) {
-  vec2 inBox = step(vec2(0.0), uvL) * step(uvL, vec2(1.0));
-  mask = inBox.x * inBox.y;
-  if (mask < 0.5) { densOut = 0.0; return vec3(0.0); }
-
-  float hum = 0.94 + 0.06 * sin(t * 2.1 + signSeed * 4.3);
-  if (signSeed > 1.5 && signSeed < 2.5 && sin(t * 17.0) * sin(t * 7.3 + 1.1) > 0.92) hum *= 0.74;
-
-  float edgeDist = min(min(uvL.x, 1.0 - uvL.x), min(uvL.y, 1.0 - uvL.y));
-  float rimTube = bar(edgeDist - 0.070, 0.025, 0.065), innerFace = smoothstep(0.11, 0.15, edgeDist);
-  float ySpan = clamp((uvL.y - 0.14) / 0.72, 0.0, 0.999), rowF = fract(ySpan * 3.0);
-  float rowGap = smoothstep(0.06, 0.14, rowF) * smoothstep(0.94, 0.86, rowF);
-  float glyphMask = neonKanjiGlyph(vec2(clamp((uvL.x - 0.16) / 0.68, 0.0, 1.0), rowF), mod(floor(ySpan * 3.0) + signSeed, 3.0)) * innerFace * rowGap;
-  float tube = clamp(max(rimTube * 0.88, glyphMask), 0.0, 1.0);
-  densOut = mix(0.20, 0.84, tube);
-  return mix(vec3(0.050, 0.040, 0.052) + neonCol * (0.12 * innerFace), mix(neonCol, vec3(1.00, 0.96, 0.94), 0.36) * 1.24, tube) * hum;
-}
-
-vec3 evalMachiyaFacade(float side, float z, float y, float roofH, float bayId, float bayU, float t, out float densOut, out float matOut) {
+vec3 evalMachiyaFacade(float side, float z, float y, float roofH, float bayId, float bayU, float t, out float densOut) {
   float bayRand = hash12(vec2(bayId + 3.1, side * 5.7 + 11.3));
   float bayRand2 = hash12(vec2(bayId * 2.3 + 7.4, side * 9.1));
   float flicker = 0.95 + 0.05 * sin(t * 2.5 + bayId * 1.9 + side);
   float plank = 0.80 + 0.20 * sin(z * 26.0 + bayId);
   vec3 col = vec3(0.112, 0.080, 0.072) * plank;
   float dens = 0.28 + 0.08 * plank;
-  matOut = 0.60;
 
   if (y < 2.22) {
     float doorZone = smoothstep(0.07, 0.11, bayU) * smoothstep(0.93, 0.89, bayU) * smoothstep(0.42, 0.48, y) * smoothstep(2.08, 2.02, y);
-    if (doorZone > 0.01) {
-      vec2 duv = vec2((bayU - 0.09) / 0.82, (y - 0.45) / 1.60), glowC = (duv - vec2(0.50, 0.36)) * vec2(1.15, 1.30);
-      float paperLum = 0.38 + 0.62 * exp(-dot(glowC, glowC) * 1.45);
-      float interiorShadow = smoothstep(0.18, 0.05, length((duv - vec2(0.32 + 0.32 * bayRand, 0.30)) * vec2(1.6, 0.9))) * 0.36;
-      vec3 shojiWarm = mix(vec3(0.58, 0.24, 0.10), vec3(1.02, 0.72, 0.34), clamp(paperLum - interiorShadow, 0.0, 1.0)) * flicker;
+    vec2 duv = vec2((bayU - 0.09) / 0.82, (y - 0.45) / 1.60), glowC = (duv - vec2(0.50, 0.36)) * vec2(1.15, 1.30);
+    float paperLum = 0.38 + 0.62 * exp(-dot(glowC, glowC) * 1.45);
+    vec3 shojiWarm = mix(vec3(0.58, 0.24, 0.10), vec3(1.02, 0.72, 0.34), paperLum) * flicker;
+    float isShoji = step(mod(bayId + step(0.0, side), 2.0), 0.5);
 
-      if (mod(bayId + (side > 0.0 ? 1.0 : 0.0), 2.0) < 0.5) {
-        vec2 gCell = fract(duv * vec2(4.0, 3.0));
-        float gridBar = clamp(max(edgeBar(gCell.x, 0.08, 0.14), edgeBar(gCell.y, 0.09, 0.15)), 0.0, 1.0);
-        vec3 doorCol = mix(shojiWarm, vec3(0.085, 0.058, 0.048), gridBar * 0.90);
-        float doorDens = mix(0.62 + 0.20 * paperLum, 0.24, gridBar);
-
-        float norenSway = sin(t * 1.35 + z * 0.9 + duv.x * 3.1) * 0.025 * (1.0 - smoothstep(0.60, 0.98, duv.y));
-        float norenBot = 0.58 + 0.03 * sin((duv.x + norenSway) * 9.4);
-        float inNoren = smoothstep(norenBot - 0.02, norenBot + 0.02, duv.y) * smoothstep(0.99, 0.95, duv.y)
-                      * smoothstep(0.05, 0.09, duv.x) * smoothstep(0.95, 0.91, duv.x);
-        float flapU = fract((duv.x - 0.07 + norenSway) * 3.5);
-        float norenMask = inNoren * (1.0 - edgeBar(flapU, 0.03, 0.075) * 0.92);
-        if (norenMask > 0.01) {
-          float crestDist = length((vec2(flapU, (duv.y - norenBot) / max(0.98 - norenBot, 0.1)) - vec2(0.5, 0.52)) * vec2(1.0, 1.3));
-          float kamonRing = bar(crestDist - 0.16, 0.02, 0.07);
-          vec3 norenBase = (bayRand > 0.45) ? vec3(0.11, 0.17, 0.26) : vec3(0.32, 0.10, 0.12);
-          doorCol = mix(doorCol, mix(norenBase, vec3(0.86, 0.76, 0.60), kamonRing * 0.72), norenMask);
-          doorDens = mix(doorDens, 0.36 + kamonRing * 0.36, norenMask);
-        }
-        col = mix(col, doorCol, doorZone);
-        dens = mix(dens, doorDens, doorZone);
-      } else {
-        float lattice = clamp(max(edgeBar(fract(duv.x * 11.0), 0.16, 0.28) * 0.88, bar(duv.y - 0.48, 0.04, 0.08)), 0.0, 1.0);
-        col = mix(col, mix(shojiWarm * 0.92, vec3(0.095, 0.064, 0.052), lattice), doorZone);
-        dens = mix(dens, mix(0.68, 0.26, lattice), doorZone);
-      }
-    }
-    float wainscot = smoothstep(0.46, 0.40, y);
-    if (wainscot > 0.01) col = mix(col, vec3(0.11, 0.092, 0.085) * (0.84 + 0.16 * vnoise2(vec2(z * 6.0, y * 9.0))), wainscot * 0.85);
-    col *= mix(0.56, 1.0, smoothstep(2.22, 1.72, y));
+    vec2 gCell = fract(duv * vec2(4.0, 3.0));
+    float gridBar = max(edgeBar(gCell.x, 0.08, 0.14), edgeBar(gCell.y, 0.09, 0.15));
+    float norenSway = sin(t * 1.35 + z * 0.9 + duv.x * 3.1) * 0.025 * (1.0 - smoothstep(0.60, 0.98, duv.y));
+    float norenBot = 0.58 + 0.03 * sin((duv.x + norenSway) * 9.4), flapU = fract((duv.x - 0.07 + norenSway) * 3.5);
+    float norenMask = smoothstep(norenBot - 0.02, norenBot + 0.02, duv.y) * smoothstep(0.99, 0.95, duv.y)
+                    * smoothstep(0.05, 0.09, duv.x) * smoothstep(0.95, 0.91, duv.x) * (1.0 - edgeBar(flapU, 0.03, 0.075) * 0.92);
+    float kamon = bar(length((vec2(flapU, (duv.y - norenBot) / max(0.98 - norenBot, 0.1)) - vec2(0.5, 0.52)) * vec2(1.0, 1.3)) - 0.16, 0.02, 0.07);
+    vec3 norenCol = mix(mix(vec3(0.32, 0.10, 0.12), vec3(0.11, 0.17, 0.26), step(0.45, bayRand)), vec3(0.86, 0.76, 0.60), kamon * 0.72);
+    vec3 shojiCol = mix(mix(shojiWarm, vec3(0.085, 0.058, 0.048), gridBar * 0.90), norenCol, norenMask);
+    float lattice = max(edgeBar(fract(duv.x * 11.0), 0.16, 0.28) * 0.88, bar(duv.y - 0.48, 0.04, 0.08));
+    col = mix(col, mix(mix(shojiWarm * 0.92, vec3(0.095, 0.064, 0.052), lattice), shojiCol, isShoji), doorZone) * mix(0.56, 1.0, smoothstep(2.22, 1.72, y));
+    dens = mix(dens, mix(mix(0.68, 0.26, lattice), mix(mix(0.62 + 0.20 * paperLum, 0.24, gridBar), 0.36 + kamon * 0.36, norenMask), isShoji), doorZone);
   } else {
-    vec3 shikkuiPlaster = vec3(0.285, 0.242, 0.218) * (0.90 + 0.10 * vnoise2(vec2(z * 4.2, y * 4.2)));
-    col = mix(vec3(0.185, 0.128, 0.102) * plank, shikkuiPlaster, 0.68);
-    dens = 0.32 + 0.06 * vnoise2(vec2(z * 5.0, y * 5.0));
-
+    col = mix(vec3(0.185, 0.128, 0.102) * plank, vec3(0.285, 0.242, 0.218), 0.68);
+    dens = 0.34;
     float winTop = min(roofH - 0.32, 3.92);
     float win2f = smoothstep(0.14, 0.18, bayU) * smoothstep(0.86, 0.82, bayU) * smoothstep(2.74, 2.80, y) * smoothstep(winTop + 0.04, winTop - 0.02, y);
-    if (win2f > 0.01) {
-      vec2 wuv = vec2((bayU - 0.16) / 0.68, clamp((y - 2.77) / max(winTop - 2.77, 0.3), 0.0, 1.0));
-      vec2 gCell2 = fract(wuv * vec2(4.0, 2.0));
-      float bar2 = clamp(max(edgeBar(gCell2.x, 0.08, 0.14), edgeBar(gCell2.y, 0.10, 0.16)), 0.0, 1.0);
-      float railing = clamp(max(bar(wuv.y - 0.32, 0.035, 0.065), step(wuv.y, 0.32) * bar(fract(wuv.x * 9.0) - 0.5, 0.14, 0.24) * 0.85), 0.0, 1.0);
-      vec3 paneCol; float paneDens;
-      if (bayRand2 > 0.32) {
-        vec2 wC = (wuv - vec2(0.5, 0.45)) * 1.3;
-        float lum2 = 0.45 + 0.55 * exp(-dot(wC, wC));
-        vec3 warm2 = (bayRand > 0.68) ? mix(vec3(0.62, 0.24, 0.22), vec3(0.98, 0.64, 0.42), lum2)
-                                      : mix(vec3(0.56, 0.26, 0.11), vec3(0.96, 0.68, 0.34), lum2);
-        paneCol = mix(warm2 * flicker * 0.88, vec3(0.085, 0.060, 0.052), max(bar2 * 0.88, railing * 0.92));
-        paneDens = mix(0.56 + 0.22 * lum2, 0.24, max(bar2, railing));
-      } else {
-        float mushiko = bar(fract(wuv.x * 7.0) - 0.5, 0.14, 0.24);
-        paneCol = mix(vec3(0.095, 0.098, 0.135), vec3(0.055, 0.044, 0.042), max(mushiko * 0.85, railing));
-        paneDens = mix(0.28, 0.20, max(mushiko, railing));
-      }
-      col = mix(col, paneCol, win2f);
-      dens = mix(dens, paneDens, win2f);
-    }
-    col *= mix(0.52, 1.0, smoothstep(roofH, roofH - 0.55, y));
+    vec2 wuv = vec2((bayU - 0.16) / 0.68, clamp((y - 2.77) / max(winTop - 2.77, 0.3), 0.0, 1.0)), gCell2 = fract(wuv * vec2(4.0, 2.0));
+    float bar2 = max(max(edgeBar(gCell2.x, 0.08, 0.14), edgeBar(gCell2.y, 0.10, 0.16)), max(bar(wuv.y - 0.32, 0.035, 0.065), step(wuv.y, 0.32) * bar(fract(wuv.x * 9.0) - 0.5, 0.14, 0.24) * 0.85));
+    float lum2 = 0.45 + 0.55 * exp(-dot((wuv - vec2(0.5, 0.45)) * 1.3, (wuv - vec2(0.5, 0.45)) * 1.3));
+    vec3 warm2 = mix(mix(vec3(0.56, 0.26, 0.11), vec3(0.96, 0.68, 0.34), lum2), mix(vec3(0.62, 0.24, 0.22), vec3(0.98, 0.64, 0.42), lum2), step(0.68, bayRand));
+    float isLit = step(0.32, bayRand2);
+    vec3 paneCol = mix(mix(vec3(0.095, 0.098, 0.135), vec3(0.055, 0.044, 0.042), bar2), mix(warm2 * flicker * 0.88, vec3(0.085, 0.060, 0.052), bar2 * 0.90), isLit);
+    col = mix(col, paneCol, win2f) * mix(0.52, 1.0, smoothstep(roofH, roofH - 0.55, y));
+    dens = mix(dens, mix(0.24, mix(0.56 + 0.22 * lum2, 0.24, bar2), isLit), win2f);
   }
 
-  float timberFrame = clamp(max(
-    max(edgeBar(bayU, 0.045, 0.075), bar(bayU - 0.52, 0.028, 0.052) * step(2.22, y) * 0.75),
-    max(bar(y - 2.12, 0.045, 0.085), max(bar(y - 2.56, 0.040, 0.078), bar(y - (roofH - 0.14), 0.045, 0.082)))), 0.0, 1.0);
+  float timberFrame = max(max(edgeBar(bayU, 0.045, 0.075), bar(y - 2.12, 0.045, 0.085)), max(bar(y - 2.56, 0.040, 0.078), bar(y - (roofH - 0.14), 0.045, 0.082)));
   col = mix(col, vec3(0.068, 0.048, 0.042), timberFrame * 0.88);
   dens = mix(dens, 0.24, timberFrame * 0.72);
 
-  vec2 dR = vec2((z - 4.25) * 0.68, (y - 3.12) * 0.85);
-  vec2 dC = vec2((z - 5.85) * 0.65, (y - 3.04) * 0.85);
-  vec2 dK = vec2((z - 8.75) * 0.72, (y - 2.78) * 0.90);
-  float nearRose = step(side, 0.0) * exp(-dot(dR, dR)), nearCyan = step(0.0, side) * exp(-dot(dC, dC)), nearCoral = step(side, 0.0) * exp(-dot(dK, dK));
-  col += vec3(0.56, 0.10, 0.26) * nearRose * 0.52 + vec3(0.06, 0.44, 0.50) * nearCyan * 0.48 + vec3(0.50, 0.18, 0.06) * nearCoral * 0.40;
-  col += vec3(0.32, 0.15, 0.055) * exp(-pow((y - 1.92) * 1.45, 2.0)) * (0.45 + 0.55 * pow(0.5 + 0.5 * cos(z * 2.45 + (side > 0.0 ? 1.2 : 0.0)), 2.0));
-  col += vec3(0.22, 0.20, 0.24) * smoothstep(0.62, 0.95, vnoise2(vec2(z * 14.0, y * 1.8 - t * 0.45))) * 0.06;
-
+  float nearRose = step(side, 0.0) * exp(-sq((z - 4.25) * 0.68) - sq((y - 3.12) * 0.85));
+  float nearCyan = step(0.0, side) * exp(-sq((z - 5.85) * 0.65) - sq((y - 3.04) * 0.85));
+  float nearCoral = step(side, 0.0) * exp(-sq((z - 8.75) * 0.72) - sq((y - 2.78) * 0.90));
+  float cLan = 0.5 + 0.5 * cos(z * 2.45 + step(0.0, side) * 1.2);
+  col += vec3(0.56, 0.10, 0.26) * nearRose * 0.52 + vec3(0.06, 0.44, 0.50) * nearCyan * 0.48 + vec3(0.50, 0.18, 0.06) * nearCoral * 0.40
+       + vec3(0.32, 0.15, 0.055) * exp(-sq((y - 1.92) * 1.45)) * (0.45 + 0.55 * cLan * cLan);
   densOut = clamp(dens + (nearRose + nearCyan) * 0.16, 0.16, 0.88);
   return col;
-}
-
-float rainLayer(vec2 uv, float scaleX, float scaleY, float speed, float seed, float t) {
-  vec2 g = vec2((uv.x + uv.y * 0.17) * scaleX, uv.y * scaleY + t * speed), cell = floor(g), f = fract(g);
-  if (hash12(cell + vec2(seed * 17.3, seed * 31.7)) < 0.70) return 0.0;
-  float xOff = 0.18 + 0.64 * hash12(cell + vec2(9.1, seed * 11.4));
-  return bar(f.x - xOff, 0.014, 0.080) * smoothstep(0.02, 0.26, f.y) * smoothstep(0.98, 0.36, f.y) * (0.45 + 0.55 * hash12(cell + vec2(3.7, 21.9)));
 }
 
 void main() {
@@ -1718,34 +1701,30 @@ void main() {
   vec3 ro = vec3(0.0, 1.42, -0.25);
   mat3 cam;
   vec3 rd = camRay(ro, vec3(-0.02, 2.26, 10.50), uv, 1.24, cam);
-  float horizonY = -0.097;
+  float horizonY = -0.097, invZ = 1.0 / max(rd.z, 0.05);
 
   // 1. Night sky, veiled moon, Higashiyama hills & 5-tier Yasaka Pagoda
   float skyH = clamp((uv.y - horizonY) / (0.52 - horizonY), 0.0, 1.0);
   vec3 col = mix(mix(vec3(0.36, 0.21, 0.175), vec3(0.145, 0.135, 0.210), smoothstep(0.0, 0.45, skyH)), vec3(0.072, 0.072, 0.128), smoothstep(0.42, 1.0, skyH));
-  vec2 cloudDrift = vec2(t * 0.016, -t * 0.004);
-  float cloudA = fbm2(uv * vec2(2.6, 4.2) + cloudDrift), cloudB = fbm2(uv * vec2(4.8, 7.2) - cloudDrift * 0.7 + vec2(4.1, 2.7));
+  float cloudA = vnoise2(uv * vec2(2.6, 4.2) + vec2(t * 0.016, -t * 0.004));
   float moonDist = length((uv - vec2(0.11, 0.34)) * vec2(0.86, 1.0));
   float moonHalo = exp(-moonDist * moonDist * 4.6) * (0.60 + 0.40 * cloudA), moonDisc = smoothstep(0.048, 0.016, moonDist) * (0.58 + 0.42 * cloudA);
   col += vec3(0.30, 0.32, 0.40) * moonHalo * smoothstep(horizonY, horizonY + 0.20, uv.y) + vec3(0.70, 0.68, 0.60) * moonDisc
-       + mix(vec3(0.12, 0.105, 0.148), vec3(0.22, 0.175, 0.165), 1.0 - skyH) * smoothstep(0.30, 0.78, cloudA * 0.65 + cloudB * 0.35);
+       + mix(vec3(0.12, 0.105, 0.148), vec3(0.22, 0.175, 0.165), 1.0 - skyH) * smoothstep(0.30, 0.78, cloudA);
 
   vec3 viewN = vec3(0.0, 0.0, 1.0);
   float tBest = 80.0, metaMat = 0.05;
   float asciiDens = clamp(0.15 + cloudA * 0.20 + moonHalo * 0.34 + moonDisc * 0.42, 0.10, 0.66);
 
-  float farRidge = horizonY + 0.23 + 0.068 * sin(uv.x * 2.5 + 0.8) + 0.036 * fbm2(vec2(uv.x * 4.2, 1.7));
+  float farRidge = horizonY + 0.23 + 0.068 * sin(uv.x * 2.5 + 0.8) + 0.032 * vnoise2(vec2(uv.x * 4.2, 1.7));
   if (uv.y < farRidge && uv.y >= horizonY - 0.02) {
     float hNorm = clamp((farRidge - uv.y) / 0.26, 0.0, 1.0), crestRim = smoothstep(0.024, 0.0, farRidge - uv.y);
-    vec3 ridgeCol = mix(vec3(0.195, 0.168, 0.215), vec3(0.105, 0.090, 0.115), hNorm) + vec3(0.28, 0.28, 0.34) * crestRim * 0.65;
-    col = mix(vec3(0.34, 0.21, 0.165), ridgeCol, 0.26 + 0.68 * smoothstep(0.0, 0.38, (uv.y - horizonY) / 0.25));
+    col = mix(vec3(0.34, 0.21, 0.165), mix(vec3(0.195, 0.168, 0.215), vec3(0.105, 0.090, 0.115), hNorm) + vec3(0.28, 0.28, 0.34) * crestRim * 0.65, 0.26 + 0.68 * smoothstep(0.0, 0.38, (uv.y - horizonY) / 0.25));
     tBest = 46.0; metaMat = 0.42; asciiDens = 0.28 + 0.16 * hNorm + crestRim * 0.18;
   }
-
-  float midRidge = horizonY + 0.14 + 0.044 * sin(uv.x * 3.8 - 0.9) + 0.024 * fbm2(vec2(uv.x * 6.5, 4.3));
+  float midRidge = horizonY + 0.14 + 0.044 * sin(uv.x * 3.8 - 0.9) + 0.020 * vnoise2(vec2(uv.x * 6.5, 4.3));
   if (uv.y < midRidge && uv.y >= horizonY - 0.02) {
-    float hNorm = clamp((midRidge - uv.y) / 0.16, 0.0, 1.0);
-    float townGlow = exp(-pow(uv.x + 0.01, 2.0) * 5.2) * (1.0 - hNorm * 0.65) * 0.78;
+    float hNorm = clamp((midRidge - uv.y) / 0.16, 0.0, 1.0), townGlow = exp(-sq(uv.x + 0.01) * 5.2) * (1.0 - hNorm * 0.65) * 0.78;
     col = mix(col, mix(vec3(0.15, 0.12, 0.138), vec3(0.088, 0.072, 0.082), hNorm) + vec3(0.84, 0.40, 0.19) * townGlow, 0.90);
     tBest = 34.0; metaMat = 0.46; asciiDens = 0.34 + 0.14 * hNorm + townGlow * 0.24;
   }
@@ -1762,11 +1741,12 @@ void main() {
       pagMask = max(pagMask, step(abs(dxP), wallW) * inRange(uv.y, tierY - 0.052, tierY));
       pagTrim = max(pagTrim, step(abs(dxP), wallW * 0.96) * smoothstep(tierY - 0.017, tierY - 0.012, uv.y) * smoothstep(tierY - 0.002, tierY - 0.006, uv.y));
       float dyW = uv.y - (tierY - 0.026);
-      float wC = bar(dxP, 0.003, 0.012) * bar(dyW, 0.004, 0.014);
-      float wS = max(bar(dxP + wallW * 0.42, 0.003, 0.010), bar(dxP - wallW * 0.42, 0.003, 0.010)) * bar(dyW, 0.004, 0.012);
-      pagWin = max(pagWin, max(wC, wS) * (0.80 + 0.20 * sin(t * 1.3 + ft * 2.1)));
-      float tSh, rM = kyotoRoofMask(uv, vec2(pagBase.x, tierY), halfW, 0.028 - ft * 0.0015, 0.021, tSh);
-      if (rM > 0.01) { pagMask = max(pagMask, rM); pagRoof = max(pagRoof, tSh * rM); }
+      float wAll = max(bar(dxP, 0.003, 0.012), max(bar(dxP + wallW * 0.42, 0.003, 0.010), bar(dxP - wallW * 0.42, 0.003, 0.010))) * bar(dyW, 0.004, 0.013);
+      pagWin = max(pagWin, wAll * (0.80 + 0.20 * sin(t * 1.3 + ft * 2.1)));
+      float u = abs(dxP) / halfW, uc = clamp(u, 0.0, 1.05), sori = 0.021 * uc * uc * (0.68 + 0.32 * uc);
+      float topY = tierY + (0.028 - ft * 0.0015) * (1.0 - smoothstep(0.0, 1.0, u)) + sori * 0.65, botY = tierY - 0.009 + sori;
+      float rM = step(u, 1.05) * smoothstep(botY - 0.0035, botY + 0.0018, uv.y) * smoothstep(topY + 0.0035, topY - 0.0025, uv.y);
+      pagMask = max(pagMask, rM); pagRoof = max(pagRoof, rM * mix(0.32, 0.96, 0.5 + 0.5 * sin(dxP * 190.0)));
     }
     float spireY = pagBase.y + 0.336;
     float pagSpire = max(bar(dxP, 0.0010, 0.0048) * inRange(uv.y, spireY, spireY + 0.102),
@@ -1782,278 +1762,194 @@ void main() {
   }
 
   if (rd.z > 0.05) {
-    float tEnd = (16.5 - ro.z) / rd.z;
+    float tEnd = (16.5 - ro.z) * invZ;
     vec3 pEnd = ro + rd * tEnd;
     if (abs(pEnd.x) < ALLEY_W + 0.2 && pEnd.y >= 0.0 && pEnd.y < 3.4) {
       if (pEnd.y < 1.15) {
         float tread = smoothstep(0.18, 0.35, fract(pEnd.y * 5.5));
-        vec3 stCol = mix(vec3(0.11, 0.088, 0.084), vec3(0.24, 0.185, 0.155), tread) + vec3(0.36, 0.19, 0.095) * exp(-pEnd.x * pEnd.x * 0.65) * 0.55;
-        col = mix(col, stCol, 0.88); tBest = tEnd; metaMat = 0.54; viewN = normalize(vec3(0.0, 0.45, 0.88)); asciiDens = 0.36 + tread * 0.22;
+        col = mix(col, mix(vec3(0.11, 0.088, 0.084), vec3(0.24, 0.185, 0.155), tread) + vec3(0.36, 0.19, 0.095) * exp(-pEnd.x * pEnd.x * 0.65) * 0.55, 0.88);
+        tBest = tEnd; metaMat = 0.54; asciiDens = 0.36 + tread * 0.22;
       }
-      float posts = max(bar(pEnd.x + 1.05, 0.05, 0.11), bar(pEnd.x - 1.05, 0.05, 0.11)) * inRange(pEnd.y, 0.95, 2.75);
-      float beams = max(bar(pEnd.y - 2.38, 0.03, 0.08) * step(abs(pEnd.x), 1.32), bar(pEnd.y - (2.74 + 0.06 * pEnd.x * pEnd.x), 0.04, 0.10) * step(abs(pEnd.x), 1.54));
-      float torii = clamp(max(posts, beams), 0.0, 1.0);
-      if (torii > 0.01) {
-        col = mix(col, mix(vec3(0.36, 0.11, 0.095), vec3(0.54, 0.18, 0.13), smoothstep(1.0, 2.8, pEnd.y)), torii * 0.82);
-        tBest = min(tBest, tEnd - 0.1); metaMat = 0.60; asciiDens = max(asciiDens, 0.54 * torii);
-      }
+      float torii = clamp(max(max(bar(pEnd.x + 1.05, 0.05, 0.11), bar(pEnd.x - 1.05, 0.05, 0.11)) * inRange(pEnd.y, 0.95, 2.75),
+                    max(bar(pEnd.y - 2.38, 0.03, 0.08) * step(abs(pEnd.x), 1.32), bar(pEnd.y - (2.74 + 0.06 * pEnd.x * pEnd.x), 0.04, 0.10) * step(abs(pEnd.x), 1.54))), 0.0, 1.0);
+      if (torii > 0.01) { col = mix(col, mix(vec3(0.36, 0.11, 0.095), vec3(0.54, 0.18, 0.13), smoothstep(1.0, 2.8, pEnd.y)), torii * 0.82); tBest = min(tBest, tEnd - 0.1); metaMat = 0.60; asciiDens = max(asciiDens, 0.54 * torii); }
     }
   }
 
-  // 2. Overhead sagging power wires
-  if (uv.y > horizonY + 0.05 && abs(uv.x) < 0.65) {
-    for (int w = z0; w < 4; w++) {
-      float fw = float(w), wz = 3.2 + fw * 2.55, tW = (wz - ro.z) / max(rd.z, 0.05);
-      if (tW > 0.5 && tW < tBest) {
-        vec3 pw = ro + rd * tW;
-        if (abs(pw.x) < ALLEY_W + 0.1) {
-          float wireY = 3.85 + 0.18 * sin(fw * 1.7) + pw.x * ((w == 1 || w == 3) ? -0.09 : 0.08) - (0.24 + 0.07 * sin(fw * 2.1)) * (1.0 - (pw.x * pw.x) / (ALLEY_W * ALLEY_W));
-          float wTh = 0.016 + 0.0028 * wz, wireM = bar(pw.y - wireY, wTh * 0.28, wTh);
-          if (wireM > 0.01) {
-            vec3 wireCol = vec3(0.28, 0.26, 0.34) + mix(vec3(0.65, 0.48, 0.34), (pw.x < 0.0) ? vec3(0.98, 0.38, 0.62) : vec3(0.28, 0.92, 1.00), 0.60) * smoothstep(0.88, 0.98, sin(pw.x * 16.0 + fw * 3.1)) * 0.55;
-            col = mix(col, wireCol, wireM * 0.88); tBest = tW; metaMat = 0.56; asciiDens = max(asciiDens, 0.50 * wireM);
-          }
-        }
-      }
-    }
-  }
-
-  // 3. Rain-slicked flagstone & cobblestone alley floor
+  // 2. Rain-slicked cobblestone alley floor + animated ripples + neon reflections
   if (rd.y < -0.002) {
     float tG = -ro.y / rd.y;
     vec3 pG = ro + rd * tG;
     if (tG > 0.5 && tG < tBest && pG.z > 0.8 && pG.z < 16.8 && abs(pG.x) <= ALLEY_W + 0.12) {
       float gx = pG.x, gz = pG.z, ax = abs(gx), depthFade = exp(-gz * 0.095);
-      float isCenter = smoothstep(0.86, 0.78, ax), isCurb = smoothstep(2.18, 2.26, ax), gutter = exp(-pow((ax - 2.16) * 18.0, 2.0));
-      float cTone, sTone;
-      float cGrout = tileLayer(gx, gz, 1.45, 1.35, 0.025, 0.060, 0.0, cTone);
-      float sGrout = tileLayer(gx, gz, 3.80, 3.60, 0.040, 0.100, 19.0, sTone);
-      float grout = mix(sGrout, cGrout, isCenter), stoneGrain = vnoise2(vec2(gx * 4.8, gz * 4.8));
-      float puddleMask = smoothstep(0.34, 0.68, fbm2(vec2(gx * 0.65, gz * 0.35)));
-
-      vec3 wetStone = mix(mix(vec3(0.095, 0.082, 0.092), vec3(0.195, 0.162, 0.160), mix(sTone, cTone, isCenter) * 0.55 + stoneGrain * 0.45),
-                          vec3(0.225, 0.188, 0.172), isCenter * 0.30 + isCurb * 0.34)
-                    * (1.0 - grout * 0.54 * depthFade) * (1.0 - gutter * 0.55);
+      float isCenter = smoothstep(0.86, 0.78, ax), gutter = exp(-sq((ax - 2.16) * 18.0));
+      vec2 tSc = mix(vec2(3.80, 3.60), vec2(1.45, 1.35), isCenter);
+      float row = floor(gz * tSc.y), colI = gx * tSc.x + mod(row, 2.0) * 0.5;
+      vec2 tile = fract(vec2(colI, gz * tSc.y));
+      float grout = 1.0 - smoothstep(0.032, 0.082, min(min(tile.x, 1.0 - tile.x), min(tile.y, 1.0 - tile.y)));
+      float stoneGrain = vnoise2(vec2(gx * 4.8, gz * 4.8)), puddleMask = smoothstep(0.34, 0.68, vnoise2(vec2(gx * 0.65, gz * 0.35)));
+      vec3 wetStone = mix(vec3(0.095, 0.082, 0.092), vec3(0.205, 0.172, 0.165), hash12(vec2(floor(colI), row)) * 0.52 + stoneGrain * 0.48 + isCenter * 0.18)
+                    * (1.0 - grout * 0.52 * depthFade) * (1.0 - gutter * 0.55);
 
       float ripWave = 0.0, ripRing = 0.0;
-      for (int r = z0; r < 8; r++) {
-        float fr = float(r), ph = t * (0.46 + 0.065 * fr) + fr * 0.291, life = fract(ph), cycle = floor(ph);
+      for (int r = z0; r < 6; r++) {
+        float fr = float(r), ph = t * (0.46 + 0.075 * fr) + fr * 0.317, life = fract(ph), cycle = floor(ph);
         vec2 rPos = vec2((hash12(vec2(cycle, fr * 6.7 + 1.1)) - 0.5) * 3.8, 2.1 + hash12(vec2(cycle + 11.3, fr * 4.9)) * 9.8);
         float dR = length(vec2(gx, gz) - rPos), rad = life * 0.56;
-        float ring = exp(-pow((dR - rad) * 14.5, 2.0)) * (1.0 - life) * smoothstep(0.0, 0.10, life);
-        ripWave += sin((dR - rad) * 34.0) * ring;
-        ripRing += ring;
+        float ring = exp(-sq((dR - rad) * 14.5)) * (1.0 - life) * smoothstep(0.0, 0.10, life);
+        ripWave += sin((dR - rad) * 34.0) * ring; ripRing += ring;
       }
 
       float rx = gx + ripWave * 0.095 + (stoneGrain - 0.5) * 0.045;
       float shimmer = 0.78 + 0.22 * sin(gz * 7.5 - t * 2.5 + ripWave * 5.0);
-      float wetGloss = mix(0.55, 1.08, puddleMask) * mix(0.45, 1.0, smoothstep(1.8, 9.5, gz));
-      float lanW = 0.68 + gz * 0.045;
-      vec3 warmRef = vec3(1.12, 0.58, 0.20) * (exp(-pow((rx + 2.05) / lanW, 2.0)) * (0.62 + 0.38 * sin(gz * 1.95) * sin(gz * 1.95))
-                   + exp(-pow((rx - 2.05) / lanW, 2.0)) * (0.62 + 0.38 * cos(gz * 1.85) * cos(gz * 1.85))) * shimmer * 0.88
-                   + vec3(0.68, 0.40, 0.22) * exp(-pow((rx + 0.04) / (0.72 + gz * 0.04), 2.0)) * smoothstep(2.0, 11.5, gz) * 0.44;
-      float refRose = exp(-pow((rx + 1.48) / (0.48 + gz * 0.032), 2.0)) * smoothstep(1.6, 4.4, gz) * smoothstep(10.5, 4.4, gz) * (0.78 + 0.22 * sin(gz * 9.0 - t * 2.8));
-      float refCyan = exp(-pow((rx - 1.42) / (0.50 + gz * 0.034), 2.0)) * smoothstep(2.2, 5.8, gz) * smoothstep(12.2, 5.8, gz) * (0.78 + 0.22 * cos(gz * 8.4 - t * 2.4));
-      float refCoral = exp(-pow((rx + 1.55) / 0.56, 2.0)) * smoothstep(4.5, 8.6, gz) * smoothstep(14.0, 8.6, gz);
-      float refViolet = exp(-pow((rx - 1.52) / 0.56, 2.0)) * smoothstep(6.5, 10.6, gz) * smoothstep(15.5, 10.6, gz);
-      vec3 neonRef = vec3(1.24, 0.24, 0.58) * refRose * 1.05 + vec3(0.16, 1.02, 1.12) * refCyan * 1.00
-                   + vec3(1.12, 0.40, 0.16) * refCoral * 0.54 + vec3(0.62, 0.38, 1.16) * refViolet * 0.46;
-
+      float wetGloss = mix(0.55, 1.08, puddleMask) * mix(0.45, 1.0, smoothstep(1.8, 9.5, gz)), lanW = 0.68 + gz * 0.045;
+      vec3 warmRef = vec3(1.12, 0.58, 0.20) * (exp(-sq((rx + 2.05) / lanW)) * (0.62 + 0.38 * sq(sin(gz * 1.95)))
+                   + exp(-sq((rx - 2.05) / lanW)) * (0.62 + 0.38 * sq(cos(gz * 1.85)))) * shimmer * 0.88
+                   + vec3(0.68, 0.40, 0.22) * exp(-sq((rx + 0.04) / (0.72 + gz * 0.04))) * smoothstep(2.0, 11.5, gz) * 0.44;
+      vec3 neonRef = vec3(0.0);
+      for (int n = z0; n < 4; n++) {
+        vec4 nr = NEON_RECT[n], nm = NEON_META[n], nc = NEON_COL[n];
+        float rw = (n < 2) ? (0.49 + gz * 0.033) : 0.56;
+        neonRef += nc.rgb * exp(-sq((rx - nm.y) / rw)) * smoothstep(nm.z, nr.x, gz) * smoothstep(nm.w, nr.x, gz) * (0.80 + 0.20 * sin(gz * 8.6 - t * 2.6 + float(n))) * nc.w;
+      }
       vec3 totalRef = (warmRef * 1.08 + neonRef) * wetGloss;
-      vec3 groundCol = wetStone + vec3(0.19, 0.18, 0.25) * mix(0.32, 0.78, puddleMask) * smoothstep(1.8, 12.0, gz) * 0.54 + totalRef;
-      vec3 ringCol = mix(vec3(0.84, 0.78, 0.76), normalize(totalRef + vec3(0.05)) * 1.24, clamp(length(totalRef) * 0.9, 0.0, 1.0));
-      groundCol += ringCol * ripRing * 1.12 * depthFade + (vec3(0.55, 0.32, 0.16) + neonRef * 0.45) * gutter * 0.45 * depthFade;
+      vec3 groundCol = wetStone + vec3(0.19, 0.18, 0.25) * mix(0.32, 0.78, puddleMask) * smoothstep(1.8, 12.0, gz) * 0.54 + totalRef
+                     + mix(vec3(0.84, 0.78, 0.76), normalize(totalRef + vec3(0.05)) * 1.24, clamp(length(totalRef) * 0.9, 0.0, 1.0)) * ripRing * 1.12 * depthFade
+                     + (vec3(0.55, 0.32, 0.16) + neonRef * 0.45) * gutter * 0.45 * depthFade;
       col = mix(groundCol, vec3(0.24, 0.155, 0.135), expFog(gz, 5.2, 0.085) * 0.58);
       tBest = tG; metaMat = 0.24; viewN = normalize(vec3(ripWave * 0.30, 0.94, 0.18));
       asciiDens = clamp(0.20 + length(totalRef) * 0.52 + ripRing * 0.58 + grout * 0.10, 0.16, 0.92);
     }
   }
 
-  // 4. Left & right 3D receding machiya facades + projecting kawara eaves
+  // 3. Left & right 3D machiya facades + projecting kawara eaves
   for (int s = z0; s < 2; s++) {
     float side = (s == 0) ? -1.0 : 1.0;
     if (rd.x * side > 1e-4) {
       float tW = (side * ALLEY_W - ro.x) / rd.x;
-      if (tW > 0.4 && tW < tBest) {
-        vec3 pw = ro + rd * tW;
-        if (pw.z >= 1.2 && pw.z <= 16.4 && pw.y >= 0.0) {
-          float bayPos = (pw.z - 1.2) / 2.45, bayId = floor(bayPos), roofH = bayRoofH(bayId, side);
-          if (pw.y <= roofH) {
-            float fDens, fMat;
-            vec3 fCol = evalMachiyaFacade(side, pw.z, pw.y, roofH, bayId, fract(bayPos), t, fDens, fMat);
-            col = mix(fCol, vec3(0.24, 0.155, 0.135), expFog(pw.z, 4.8, 0.072) * 0.62);
-            tBest = tW; metaMat = fMat; viewN = normalize(vec3(-side * 0.92, 0.08, 0.36)); asciiDens = fDens;
-          }
+      vec3 pw = ro + rd * tW;
+      if (tW > 0.4 && tW < tBest && pw.z >= 1.2 && pw.z <= 16.4 && pw.y >= 0.0) {
+        float bayPos = (pw.z - 1.2) / 2.45, bayId = floor(bayPos), roofH = bayRoofH(bayId, side);
+        if (pw.y <= roofH) {
+          float fDens;
+          col = mix(evalMachiyaFacade(side, pw.z, pw.y, roofH, bayId, fract(bayPos), t, fDens), vec3(0.24, 0.155, 0.135), expFog(pw.z, 4.8, 0.072) * 0.62);
+          tBest = tW; metaMat = 0.60; viewN = normalize(vec3(-side * 0.92, 0.08, 0.36)); asciiDens = fDens;
         }
       }
     }
-
     vec3 nHis = normalize(vec3(-side * 0.72, 1.0, 0.0));
     float denH = dot(rd, nHis);
     if (abs(denH) > 1e-4) {
       float tH = dot(vec3(side * (ALLEY_W - 0.52), 2.18, 0.0) - ro, nHis) / denH;
-      if (tH > 0.4 && tH < tBest) {
-        vec3 ph = ro + rd * tH;
-        float ax = abs(ph.x);
-        if (ph.x * side > 0.0 && ph.z >= 1.2 && ph.z <= 16.3 && ax >= ALLEY_W - 0.52 && ax <= ALLEY_W + 0.04) {
-          float tileRib = 0.5 + 0.5 * sin(ph.z * 20.0), edgeLip = smoothstep(ALLEY_W - 0.44, ALLEY_W - 0.52, ax);
-          vec3 roofCol = (denH > 0.0)
-            ? (vec3(0.10, 0.070, 0.058) * (0.72 + 0.28 * sin(ph.z * 16.0)) + vec3(0.32, 0.15, 0.06) * (0.4 + 0.6 * edgeLip))
-            : (mix(vec3(0.095, 0.085, 0.105), vec3(0.28, 0.24, 0.25), tileRib * 0.80)
-               + vec3(0.75, 0.16, 0.38) * step(side, 0.0) * exp(-pow((ph.z - 4.25) * 0.70, 2.0)) * 0.65
-               + vec3(0.10, 0.64, 0.72) * step(0.0, side) * exp(-pow((ph.z - 5.85) * 0.65, 2.0)) * 0.60
-               + vec3(0.36, 0.22, 0.14) * edgeLip * 0.55);
-          col = mix(roofCol, vec3(0.24, 0.155, 0.135), expFog(ph.z, 4.8, 0.072) * 0.60);
-          tBest = tH; metaMat = 0.62; viewN = normalize(denH > 0.0 ? -nHis : nHis);
-          asciiDens = clamp(0.42 + tileRib * 0.28 + edgeLip * 0.18, 0.26, 0.84);
-        }
-      }
-    }
-
-    vec3 nTop = normalize(vec3(-side * 0.78, 1.0, 0.0));
-    float denT = dot(rd, nTop);
-    if (abs(denT) > 1e-4 && rd.x * side > 1e-4) {
-      float zApprox = clamp(ro.z + rd.z * max((side * (ALLEY_W - 0.28) - ro.x) / rd.x, 1.2), 1.2, 16.2);
-      float tT = dot(vec3(side * (ALLEY_W - 0.58), bayRoofH(floor((zApprox - 1.2) / 2.45), side) - 0.10, 0.0) - ro, nTop) / denT;
-      if (tT > 0.4 && tT < tBest) {
-        vec3 pt = ro + rd * tT;
-        float axT = abs(pt.x);
-        if (pt.x * side > 0.0 && pt.z >= 1.2 && pt.z <= 16.3 && axT >= ALLEY_W - 0.58 && axT <= ALLEY_W + 0.08) {
-          float tileRibT = 0.5 + 0.5 * sin(pt.z * 18.0), rimT = smoothstep(ALLEY_W - 0.46, ALLEY_W - 0.58, axT);
-          vec3 topCol = mix(vec3(0.085, 0.075, 0.095), vec3(0.24, 0.21, 0.24), tileRibT * 0.78) + vec3(0.32, 0.24, 0.20) * rimT * 0.60;
-          col = mix(topCol, vec3(0.22, 0.15, 0.145), expFog(pt.z, 5.0, 0.070) * 0.58);
-          tBest = tT; metaMat = 0.62; viewN = normalize(denT > 0.0 ? -nTop : nTop);
-          asciiDens = clamp(0.40 + tileRibT * 0.26 + rimT * 0.20, 0.24, 0.82);
-        }
+      vec3 ph = ro + rd * tH; float ax = abs(ph.x);
+      if (tH > 0.4 && tH < tBest && ph.x * side > 0.0 && ph.z >= 1.2 && ph.z <= 16.3 && ax >= ALLEY_W - 0.52 && ax <= ALLEY_W + 0.04) {
+        float rib = 0.5 + 0.5 * sin(ph.z * 20.0), lip = smoothstep(ALLEY_W - 0.44, ALLEY_W - 0.52, ax);
+        vec3 rCol = (denH > 0.0) ? (vec3(0.10, 0.070, 0.058) * (0.72 + 0.28 * sin(ph.z * 16.0)) + vec3(0.32, 0.15, 0.06) * (0.4 + 0.6 * lip))
+                                 : (mix(vec3(0.095, 0.085, 0.105), vec3(0.28, 0.24, 0.25), rib * 0.80) + vec3(0.36, 0.22, 0.14) * lip * 0.55
+                                    + vec3(0.75, 0.16, 0.38) * step(side, 0.0) * exp(-sq((ph.z - 4.25) * 0.70)) * 0.65
+                                    + vec3(0.10, 0.64, 0.72) * step(0.0, side) * exp(-sq((ph.z - 5.85) * 0.65)) * 0.60);
+        col = mix(rCol, vec3(0.24, 0.155, 0.135), expFog(ph.z, 4.8, 0.072) * 0.60);
+        tBest = tH; metaMat = 0.62; viewN = normalize(denH > 0.0 ? -nHis : nHis); asciiDens = clamp(0.42 + rib * 0.28 + lip * 0.18, 0.26, 0.84);
       }
     }
   }
 
-  // 5. Four 3D projecting neon blade signs
-  vec3 neonHaloAcc = vec3(0.0);
+  // 4. Four 3D neon blade signs + 4 overhead sagging power wires (combined 4-step loop)
+  vec3 neonHaloAcc = vec3(0.0), lanternHaloAcc = vec3(0.0);
   if (rd.z > 0.05) {
     for (int n = z0; n < 4; n++) {
-      float sz = (n == 0) ? 4.25 : ((n == 1) ? 5.85 : ((n == 2) ? 8.75 : 10.90));
-      float sSide = (n == 0 || n == 2) ? -1.0 : 1.0, wSign = (n < 2) ? 0.58 : 0.48, hSign = (n < 2) ? 1.06 : 0.84;
-      float yBot = (n == 0) ? 2.58 : ((n == 1) ? 2.50 : ((n == 2) ? 2.34 : 2.26));
-      vec3 nCol = (n == 0) ? vec3(1.28, 0.22, 0.56) : (n == 1) ? vec3(0.14, 1.06, 1.16) : (n == 2) ? vec3(1.24, 0.42, 0.16) : vec3(0.66, 0.40, 1.22);
-      float tS = (sz - ro.z) / rd.z;
-      if (tS > 0.5) {
-        vec3 ps = ro + rd * tS;
-        float xOuter = sSide * (ALLEY_W - 0.06), xInner = sSide * (ALLEY_W - 0.06 - wSign);
-        float xMin = min(xOuter, xInner), xMax = max(xOuter, xInner);
-        vec2 dHalo = (ps.xy - vec2(0.5 * (xMin + xMax), yBot + 0.5 * hSign)) / vec2(wSign * 1.45, hSign * 1.05);
-        if (tS < tBest + 1.4) neonHaloAcc += nCol * exp(-dot(dHalo, dHalo) * 1.95) * (n < 2 ? 0.34 : 0.24) * exp(-sz * 0.04);
-        if (tS < tBest) {
-          float sMask, sDens;
-          vec3 sCol = evalNeonBladeSign(vec2((ps.x - xMin) / max(xMax - xMin, 1e-4), (ps.y - yBot) / hSign), float(n), nCol, t, sMask, sDens);
-          if (sMask > 0.5) {
-            col = mix(sCol, vec3(0.24, 0.155, 0.14), expFog(sz, 5.0, 0.060) * 0.36);
-            tBest = tS; metaMat = 0.66; viewN = vec3(0.0, 0.0, 1.0); asciiDens = sDens;
-          } else {
-            float brX = inRange(ps.x, min(xOuter, xOuter + sSide * 0.14), max(xOuter, xOuter + sSide * 0.14));
-            float brY = clamp(bar(ps.y - (yBot + 0.18), 0.015, 0.045) + bar(ps.y - (yBot + hSign - 0.18), 0.015, 0.045), 0.0, 1.0);
-            if (brX * brY > 0.5) { col = vec3(0.06, 0.05, 0.055); tBest = tS; metaMat = 0.60; asciiDens = 0.32; }
-          }
+      float fn = float(n), wz = 3.2 + fn * 2.55, tW = (wz - ro.z) * invZ;
+      vec3 pw = ro + rd * tW;
+      if (uv.y > horizonY + 0.05 && tW > 0.5 && tW < tBest && abs(pw.x) < ALLEY_W + 0.1) {
+        float wireY = 3.85 + 0.18 * sin(fn * 1.7) + pw.x * (mod(fn, 2.0) > 0.5 ? -0.09 : 0.08) - (0.24 + 0.07 * sin(fn * 2.1)) * (1.0 - sq(pw.x / ALLEY_W));
+        float wireM = bar(pw.y - wireY, 0.005, 0.024);
+        if (wireM > 0.01) { col = mix(col, vec3(0.32, 0.29, 0.38), wireM * 0.85); tBest = tW; metaMat = 0.56; asciiDens = max(asciiDens, 0.50 * wireM); }
+      }
+      vec4 nr = NEON_RECT[n], nm = NEON_META[n], nc = NEON_COL[n];
+      float tS = (nr.x - ro.z) * invZ;
+      if (tS <= 0.5) continue;
+      vec3 ps = ro + rd * tS;
+      float xOuter = nr.y * (ALLEY_W - 0.06), xInner = nr.y * (ALLEY_W - 0.06 - nr.z), xMin = min(xOuter, xInner), xMax = max(xOuter, xInner);
+      vec2 dHalo = (ps.xy - vec2(0.5 * (xMin + xMax), nm.x + 0.5 * nr.w)) / vec2(nr.z * 1.45, nr.w * 1.05);
+      if (tS < tBest + 1.4) neonHaloAcc += nc.rgb * exp(-dot(dHalo, dHalo) * 1.95) * (n < 2 ? 0.34 : 0.24) * exp(-nr.x * 0.04);
+      if (tS < tBest) {
+        vec2 uvL = vec2((ps.x - xMin) / max(xMax - xMin, 1e-4), (ps.y - nm.x) / nr.w);
+        if (uvL.x >= 0.0 && uvL.x <= 1.0 && uvL.y >= 0.0 && uvL.y <= 1.0) {
+          float hum = 0.94 + 0.06 * sin(t * 2.1 + fn * 4.3), edgeDist = min(min(uvL.x, 1.0 - uvL.x), min(uvL.y, 1.0 - uvL.y));
+          float rimTube = bar(edgeDist - 0.070, 0.025, 0.065), innerFace = smoothstep(0.11, 0.15, edgeDist);
+          float ySpan = clamp((uvL.y - 0.14) / 0.72, 0.0, 0.999), rowF = fract(ySpan * 3.0);
+          vec2 q = vec2(clamp((uvL.x - 0.16) / 0.68, 0.0, 1.0), rowF) - 0.5;
+          float gMask = max(max(bar(q.y - 0.25, 0.035, 0.095) * bar(q.x, 0.28, 0.36), bar(q.y + 0.27, 0.035, 0.095) * bar(q.x, 0.30, 0.38)),
+                            max(bar(q.x, 0.035, 0.095) * bar(q.y, 0.28, 0.36), bar(q.y + 0.01, 0.035, 0.090) * bar(q.x, 0.22, 0.30)))
+                      * innerFace * smoothstep(0.06, 0.14, rowF) * smoothstep(0.94, 0.86, rowF);
+          float tube = clamp(max(rimTube * 0.88, gMask), 0.0, 1.0);
+          vec3 sCol = mix(vec3(0.050, 0.040, 0.052) + nc.rgb * (0.12 * innerFace), mix(nc.rgb, vec3(1.00, 0.96, 0.94), 0.36) * 1.24, tube) * hum;
+          col = mix(sCol, vec3(0.24, 0.155, 0.14), expFog(nr.x, 5.0, 0.060) * 0.36);
+          tBest = tS; metaMat = 0.66; viewN = vec3(0.0, 0.0, 1.0); asciiDens = mix(0.20, 0.84, tube);
         }
       }
     }
-  }
 
-  // 6. Eight swaying chochin paper lanterns
-  vec3 lanternHaloAcc = vec3(0.0);
-  if (rd.z > 0.05) {
+    // 5. Eight swaying chochin paper lanterns
     for (int i = z0; i < 8; i++) {
       float fi = float(i), lSide = (mod(fi, 2.0) < 0.5) ? -1.0 : 1.0;
       float lz = (lSide < 0.0 ? 2.65 : 3.35) + floor(fi * 0.5) * 2.55, lx = lSide * (ALLEY_W - 0.42);
-      float sway = sin(t * 0.92 + fi * 1.7) * 0.044 + sin(t * 1.65 + fi * 2.9) * 0.012;
+      float sway = sin(t * 0.92 + fi * 1.7) * 0.044;
       vec2 rad = vec2(0.165, 0.275), center = vec2(lx + sway, 2.08 - rad.y);
-      float tL = (lz - ro.z) / rd.z;
-      if (tL > 0.5) {
-        vec3 pl = ro + rd * tL;
-        vec2 dl = pl.xy - center;
-        float flick = 0.94 + 0.06 * sin(t * 3.1 + fi * 2.3), r2 = dot(dl * vec2(1.15, 0.95), dl * vec2(1.15, 0.95));
-        if (tL < tBest + 0.9) lanternHaloAcc += vec3(1.00, 0.52, 0.19) * (exp(-r2 * 4.2) * 0.34 + exp(-r2 * 0.85) * 0.12) * flick * exp(-lz * 0.055);
-        if (tL < tBest) {
-          float cordM = bar(pl.x - mix(lx, center.x, clamp((2.18 - pl.y) / 0.14, 0.0, 1.0)), 0.004, 0.014) * inRange(pl.y, center.y + rad.y * 0.82, 2.18);
-          vec2 q = dl / rad;
-          float bodyM = smoothstep(1.06, 0.90, length(q)), maskL = max(bodyM, cordM);
-          if (maskL > 0.02) {
-            float caps = clamp(smoothstep(0.72, 0.80, q.y) * smoothstep(0.70, 0.52, abs(q.x)) + smoothstep(-0.72, -0.80, q.y) * smoothstep(0.64, 0.46, abs(q.x)), 0.0, 1.0) * bodyM;
-            float core = exp(-dot(q * vec2(1.1, 0.85), q * vec2(1.1, 0.85)) * 1.45);
-            vec3 edgePaper = (mod(fi, 3.0) < 1.5) ? vec3(0.98, 0.22, 0.11) : vec3(0.95, 0.52, 0.18);
-            vec3 rice = mix(edgePaper, vec3(1.08, 0.88, 0.52), clamp(core * 1.18, 0.0, 1.0)) * (0.82 + 0.18 * smoothstep(0.15, 0.55, abs(sin(q.y * 18.0)))) * flick;
-            vec3 lCol = mix(vec3(0.08, 0.055, 0.048), mix(rice, vec3(0.08, 0.055, 0.048), caps), bodyM);
-            col = mix(col, mix(lCol, vec3(0.28, 0.17, 0.13), expFog(lz, 5.0, 0.055) * 0.35), maskL);
-            tBest = tL; metaMat = 0.68; viewN = normalize(vec3(q.x * 0.7, q.y * 0.4, 0.85)); asciiDens = max(asciiDens, (0.86 - caps * 0.45) * maskL);
-          }
+      float tL = (lz - ro.z) * invZ;
+      if (tL <= 0.5) continue;
+      vec3 pl = ro + rd * tL;
+      vec2 dl = pl.xy - center;
+      float flick = 0.94 + 0.06 * sin(t * 3.1 + fi * 2.3), r2 = dot(dl * vec2(1.15, 0.95), dl * vec2(1.15, 0.95));
+      if (tL < tBest + 0.9) lanternHaloAcc += vec3(1.00, 0.52, 0.19) * (exp(-r2 * 4.2) * 0.34 + exp(-r2 * 0.85) * 0.12) * flick * exp(-lz * 0.055);
+      if (tL < tBest) {
+        vec2 q = dl / rad;
+        float bodyM = smoothstep(1.06, 0.90, length(q)), cordM = bar(pl.x - center.x, 0.004, 0.014) * inRange(pl.y, center.y + rad.y * 0.82, 2.18);
+        float maskL = max(bodyM, cordM);
+        if (maskL > 0.02) {
+          float caps = clamp(smoothstep(0.72, 0.80, abs(q.y)) * smoothstep(0.70, 0.50, abs(q.x)), 0.0, 1.0) * bodyM;
+          float core = exp(-dot(q * vec2(1.1, 0.85), q * vec2(1.1, 0.85)) * 1.45);
+          vec3 rice = mix(mix(vec3(0.95, 0.52, 0.18), vec3(0.98, 0.22, 0.11), step(mod(fi, 3.0), 1.5)), vec3(1.08, 0.88, 0.52), clamp(core * 1.18, 0.0, 1.0)) * (0.82 + 0.18 * abs(sin(q.y * 18.0))) * flick;
+          col = mix(col, mix(mix(vec3(0.08, 0.055, 0.048), mix(rice, vec3(0.08, 0.055, 0.048), caps), bodyM), vec3(0.28, 0.17, 0.13), expFog(lz, 5.0, 0.055) * 0.35), maskL);
+          tBest = tL; metaMat = 0.68; viewN = normalize(vec3(q.x * 0.7, q.y * 0.4, 0.85)); asciiDens = max(asciiDens, (0.86 - caps * 0.45) * maskL);
         }
       }
     }
-  }
 
-  // 7a. Kasuga stone lantern (right curb)
-  if (rd.z > 0.05) {
-    float tToro = (3.55 - ro.z) / rd.z;
-    if (tToro > 0.5 && tToro < tBest) {
-      vec3 pt = ro + rd * tToro;
-      float dx = pt.x - 1.74, dy = pt.y;
-      if (abs(dx) < 0.45 && dy >= 0.0 && dy < 1.38) {
-        float ped = bar(dx, 0.15, 0.18) * inRange(dy, 0.0, 0.16), post = bar(dx, 0.065, 0.085) * inRange(dy, 0.14, 0.66);
-        float plat = bar(dx, 0.19, 0.22) * inRange(dy, 0.62, 0.74), chmb = bar(dx, 0.13, 0.16) * inRange(dy, 0.72, 1.00);
-        float roofU = abs(dx) / 0.30, rTop = 1.00 + 0.22 * (1.0 - smoothstep(0.0, 1.0, roofU)) + 0.05 * roofU * roofU, rBot = 0.98 + 0.05 * roofU * roofU;
-        float cap = step(roofU, 1.05) * smoothstep(rBot - 0.02, rBot + 0.01, dy) * smoothstep(rTop + 0.02, rTop - 0.01, dy);
-        float sMask = clamp(max(max(ped, post), max(max(plat, chmb), max(cap, smoothstep(0.065, 0.025, length(vec2(dx, dy - 1.24)))))), 0.0, 1.0);
-        float fDist = length(vec2(dx * 1.15, dy - 0.86)), fFlick = 0.90 + 0.10 * sin(t * 4.5 + 1.2);
-        float fWin = bar(dx, 0.035, 0.095) * bar(dy - 0.86, 0.04, 0.11);
-        lanternHaloAcc += vec3(1.02, 0.56, 0.20) * exp(-fDist * fDist * 6.5) * 0.28 * fFlick;
-        if (sMask > 0.02) {
-          vec3 sCol = mix(vec3(0.26, 0.225, 0.205) * (0.84 + 0.16 * vnoise2(pt.xy * 18.0)), vec3(0.16, 0.30, 0.16), cap * smoothstep(1.04, 1.18, dy) * 0.68)
-                    + vec3(0.85, 0.45, 0.15) * exp(-fDist * fDist * 22.0) * 0.65 * fFlick;
-          sCol = mix(sCol, mix(vec3(1.10, 0.62, 0.18), vec3(1.36, 1.16, 0.78), smoothstep(0.10, 0.015, fDist)) * fFlick, fWin * 0.95);
-          col = mix(col, sCol, sMask); tBest = tToro; metaMat = 0.66; viewN = normalize(vec3(dx * 4.0, 0.22, 0.90)); asciiDens = max(asciiDens, (0.54 + fWin * 0.34) * sMask);
-        }
+    // 6. Kasuga stone lantern (right curb) & swaying bamboo (left foreground)
+    float tToro = (3.55 - ro.z) * invZ;
+    vec3 pt = ro + rd * tToro;
+    float dxT = pt.x - 1.74, dyT = pt.y;
+    if (tToro > 0.5 && tToro < tBest && abs(dxT) < 0.42 && dyT >= 0.0 && dyT < 1.36) {
+      float sMask = max(max(bar(dxT, 0.15, 0.18) * inRange(dyT, 0.0, 0.16), bar(dxT, 0.065, 0.085) * inRange(dyT, 0.14, 0.66)),
+                        max(bar(dxT, 0.19, 0.22) * inRange(dyT, 0.62, 0.74), bar(dxT, 0.13, 0.16) * inRange(dyT, 0.72, 1.00)));
+      float rU = abs(dxT) / 0.30, cap = step(rU, 1.05) * smoothstep(0.96 + 0.05 * rU * rU, 0.99 + 0.05 * rU * rU, dyT) * smoothstep(1.24 - 0.22 * rU, 1.21 - 0.22 * rU, dyT);
+      sMask = max(sMask, max(cap, smoothstep(0.065, 0.025, length(vec2(dxT, dyT - 1.24)))));
+      float fDist = length(vec2(dxT * 1.15, dyT - 0.86)), fWin = bar(dxT, 0.035, 0.095) * bar(dyT - 0.86, 0.04, 0.11);
+      lanternHaloAcc += vec3(1.02, 0.56, 0.20) * exp(-fDist * fDist * 6.5) * 0.28;
+      if (sMask > 0.02) {
+        vec3 sCol = mix(vec3(0.25, 0.22, 0.20), vec3(0.16, 0.30, 0.16), cap * smoothstep(1.04, 1.18, dyT) * 0.65) + vec3(0.85, 0.45, 0.15) * exp(-fDist * fDist * 22.0) * 0.65;
+        col = mix(col, mix(sCol, vec3(1.28, 0.98, 0.58), fWin * 0.95), sMask);
+        tBest = tToro; metaMat = 0.66; viewN = normalize(vec3(dxT * 4.0, 0.22, 0.90)); asciiDens = max(asciiDens, (0.54 + fWin * 0.34) * sMask);
       }
     }
-  }
-
-  // 7b. Swaying bamboo cluster (left foreground)
-  if (rd.z > 0.05 && uv.x < -0.26) {
-    float tBam = (2.45 - ro.z) / rd.z;
-    if (tBam > 0.5 && tBam < tBest) {
+    if (uv.x < -0.26) {
+      float tBam = (2.45 - ro.z) * invZ;
       vec3 pb = ro + rd * tBam;
-      if (pb.y >= 0.0 && pb.y < 3.6 && pb.x < -1.45 && pb.x > -2.75) {
-        for (int b = z0; b < 4; b++) {
-          float fb = float(b), hF = clamp(pb.y / 3.4, 0.0, 1.0);
-          float bx = -2.02 - fb * 0.17 + (0.10 + 0.06 * sin(fb * 2.5)) * hF + sin(t * 0.68 + fb * 1.8) * 0.055 * hF * hF;
-          float sw = mix(0.036, 0.020, hF), dB = abs(pb.x - bx), stalkM = smoothstep(sw + 0.010, sw * 0.42, dB);
-          if (stalkM > 0.02) {
-            float rim = smoothstep(-0.2, 1.0, (pb.x - bx) / max(sw, 1e-4));
-            vec3 bamCol = (mix(vec3(0.075, 0.165, 0.120), vec3(0.18, 0.33, 0.21), rim * 0.78) + vec3(0.45, 0.18, 0.24) * rim * 0.42)
-                        * (1.0 - bar(fract(pb.y * 2.6 + fb * 0.37) - 0.5, 0.01, 0.06) * 0.35);
-            col = mix(col, bamCol, stalkM * 0.92); tBest = tBam; metaMat = 0.54; asciiDens = max(asciiDens, (0.48 + rim * 0.24) * stalkM);
-          }
-          float leafBand = smoothstep(0.24, 0.45, hF);
-          if (leafBand > 0.01 && dB < 0.24) {
-            vec2 lp = vec2((pb.x - bx) * 9.5, pb.y * 6.5 + fb * 2.7);
-            float lm = smoothstep(0.38, 0.76, sin(lp.x * 2.2 + lp.y * 1.4 + sin(t * 0.9 + fb) * 0.4) * cos(lp.y * 2.4 - lp.x * 1.1)) * smoothstep(0.24, 0.03, dB) * leafBand;
-            if (lm > 0.02) {
-              col = mix(col, vec3(0.11, 0.25, 0.16) + vec3(0.28, 0.12, 0.14) * smoothstep(-0.2, 0.8, (pb.x - bx) * 4.0), lm * 0.74);
-              tBest = min(tBest, tBam); asciiDens = max(asciiDens, 0.46 * lm);
-            }
-          }
+      if (tBam > 0.5 && tBam < tBest && pb.y >= 0.0 && pb.y < 3.6 && pb.x < -1.45 && pb.x > -2.75) {
+        float hF = clamp(pb.y / 3.4, 0.0, 1.0), bCell = floor((-pb.x - 1.94) / 0.17);
+        float bx = -2.02 - clamp(bCell, 0.0, 3.0) * 0.17 + 0.11 * hF + sin(t * 0.68 + bCell * 1.8) * 0.055 * hF * hF;
+        float sw = mix(0.036, 0.020, hF), dB = abs(pb.x - bx), stalkM = smoothstep(sw + 0.010, sw * 0.42, dB);
+        if (stalkM > 0.02) {
+          float rim = smoothstep(-0.2, 1.0, (pb.x - bx) / max(sw, 1e-4));
+          col = mix(col, mix(vec3(0.075, 0.165, 0.120), vec3(0.18, 0.33, 0.21), rim * 0.78) + vec3(0.45, 0.18, 0.24) * rim * 0.42, stalkM * 0.92);
+          tBest = tBam; metaMat = 0.54; asciiDens = max(asciiDens, (0.48 + rim * 0.24) * stalkM);
         }
       }
     }
   }
 
-  // 7c. Doorway steam, rain-mist halos, upper-left eave & upper-right Momiji maple
-  vec2 steamUv = uv - vec2(-0.46, -0.02);
-  float steamEnv = exp(-dot(steamUv * vec2(5.2, 4.0), steamUv * vec2(5.2, 4.0)));
-  if (steamEnv > 0.02) {
-    float sNoise = fbm2(vec2(steamUv.x * 11.0 + sin(t * 0.7 + steamUv.y * 8.0) * 0.6, steamUv.y * 9.0 - t * 0.48));
-    col += vec3(0.95, 0.72, 0.54) * smoothstep(0.42, 0.80, sNoise) * steamEnv * 0.24;
-  }
+  // 7. Rain-mist halos, upper-left eave, upper-right Momiji maple & 3-depth slanted rain
   col += (lanternHaloAcc * 1.15 + neonHaloAcc * 1.10) * smoothstep(horizonY - 0.06, horizonY + 0.05, uv.y);
 
   float eaveL = 0.46 + (uv.x + 0.58) * 0.28, topMaskL = smoothstep(eaveL - 0.008, eaveL + 0.004, uv.y) * step(uv.x, -0.28);
@@ -2062,24 +1958,31 @@ void main() {
     col = mix(col, vec3(0.085, 0.062, 0.056) * (0.72 + 0.28 * sin(uv.x * 110.0)) + vec3(0.56, 0.22, 0.30) * lip, topMaskL * 0.95);
     tBest = 1.6; metaMat = 0.64; asciiDens = mix(asciiDens, 0.42 + lip * 0.36, topMaskL);
   }
-
   if (uv.x > 0.24 && uv.y > 0.22) {
-    float branchY = 0.45 - (0.78 - uv.x) * 0.26 + 0.022 * sin(uv.x * 9.0) + sin(t * 0.75) * 0.008 * smoothstep(0.75, 0.26, uv.x);
+    float branchY = 0.45 - (0.78 - uv.x) * 0.26 + 0.022 * sin(uv.x * 9.0) + sin(t * 0.75) * 0.008;
     vec2 mUv = vec2((uv.x - 0.48) * 18.0, (uv.y - branchY) * 22.0);
-    float mCluster = smoothstep(0.32, 0.76, sin(mUv.x * 1.9 + mUv.y * 1.1) * cos(mUv.y * 2.1 - mUv.x * 1.3))
-                   * exp(-pow((uv.y - (branchY - 0.03)) * 12.0, 2.0)) * smoothstep(0.24, 0.42, uv.x);
-    float momiji = clamp(max(bar(uv.y - branchY, 0.002, 0.008) * smoothstep(0.24, 0.38, uv.x), mCluster * 0.90), 0.0, 1.0);
+    float mCluster = smoothstep(0.32, 0.76, sin(mUv.x * 1.9 + mUv.y * 1.1) * cos(mUv.y * 2.1 - mUv.x * 1.3)) * exp(-sq((uv.y - (branchY - 0.03)) * 12.0)) * smoothstep(0.24, 0.42, uv.x);
+    float momiji = max(bar(uv.y - branchY, 0.002, 0.008) * smoothstep(0.24, 0.38, uv.x), mCluster * 0.90);
     if (momiji > 0.02) {
-      vec3 mCol = mix(vec3(0.11, 0.045, 0.052), vec3(0.46, 0.14, 0.14), mCluster) + vec3(0.10, 0.42, 0.48) * smoothstep(0.42, 0.26, uv.y) * 0.35;
-      col = mix(col, mCol, momiji * 0.88); tBest = min(tBest, 1.8); metaMat = 0.56; asciiDens = max(asciiDens, 0.54 * momiji);
+      col = mix(col, mix(vec3(0.11, 0.045, 0.052), vec3(0.46, 0.14, 0.14), mCluster) + vec3(0.10, 0.42, 0.48) * smoothstep(0.42, 0.26, uv.y) * 0.35, momiji * 0.88);
+      tBest = min(tBest, 1.8); metaMat = 0.56; asciiDens = max(asciiDens, 0.54 * momiji);
     }
   }
 
-  // 8. Multi-depth slanted rain & vignette
-  float rainTotal = (rainLayer(uv, 44.0, 7.6, 2.9, 1.0, t) * 0.38 + rainLayer(uv, 26.0, 5.0, 4.3, 2.0, t) * 0.66 + rainLayer(uv, 15.0, 3.3, 5.8, 3.0, t) * 0.82) * (1.0 - topMaskL * 0.92);
+  float rainTotal = 0.0;
+  for (int rl = z0; rl < 3; rl++) {
+    vec4 rc = RAIN_CFG[rl];
+    float seed = float(rl + 1);
+    vec2 g = vec2((uv.x + uv.y * 0.17) * rc.x, uv.y * rc.y + t * rc.z), cell = floor(g), f = fract(g);
+    if (hash12(cell + vec2(seed * 17.3, seed * 31.7)) >= 0.70) {
+      float xOff = 0.18 + 0.64 * hash12(cell + vec2(9.1, seed * 11.4));
+      rainTotal += bar(f.x - xOff, 0.014, 0.080) * smoothstep(0.02, 0.26, f.y) * smoothstep(0.98, 0.36, f.y) * (0.45 + 0.55 * hash12(cell + vec2(3.7, 21.9))) * rc.w;
+    }
+  }
+  rainTotal *= (1.0 - topMaskL * 0.92);
   if (rainTotal > 0.01) {
-    vec3 rainTint = mix(vec3(0.78, 0.80, 0.88), vec3(1.24, 0.92, 0.54), clamp(length(lanternHaloAcc) * 2.4 + pagHalo * 0.55, 0.0, 1.0) * 0.72);
-    rainTint = mix(rainTint, normalize(neonHaloAcc + vec3(0.05)) * 1.32, clamp(length(neonHaloAcc) * 2.8, 0.0, 1.0) * 0.68);
+    vec3 rainTint = mix(mix(vec3(0.78, 0.80, 0.88), vec3(1.24, 0.92, 0.54), clamp(length(lanternHaloAcc) * 2.4 + pagHalo * 0.55, 0.0, 1.0) * 0.72),
+                        normalize(neonHaloAcc + vec3(0.05)) * 1.32, clamp(length(neonHaloAcc) * 2.8, 0.0, 1.0) * 0.68);
     col += rainTint * rainTotal * 0.78;
     if (rainTotal > 0.20) { viewN = normalize(vec3(0.92, -0.35, 0.2)); metaMat = 0.50; asciiDens = max(asciiDens, clamp(0.54 + rainTotal * 0.46, 0.0, 0.92)); }
   }
@@ -2926,10 +2829,27 @@ export function createAsciiBackground({
     antialias: false, depth: false, stencil: false, alpha: false,
     preserveDrawingBuffer: false, powerPreference: 'low-power'
   });
-  const parallelExt = gl ? gl.getExtension('KHR_parallel_shader_compile') : null;
+  let parallelExt = gl ? gl.getExtension('KHR_parallel_shader_compile') : null;
+  let softwareRenderer = false;
+  if (gl) {
+    try {
+      const dbgInfo = gl.getExtension('WEBGL_debug_renderer_info');
+      const rendererStr = String(
+        (dbgInfo ? gl.getParameter(dbgInfo.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) || ''
+      );
+      softwareRenderer = SOFTWARE_RENDERER_RE.test(rendererStr);
+    } catch {}
+  }
 
   let destroyed = false, contextLost = false;
   let W = 0, H = 0, dpr = 1, atlasDpr = 1, cols = 1, rows = 1, fboW = 2, fboH = 2;
+  let qualityTierIdx = softwareRenderer ? 2 : 0;
+  let fboScale = softwareRenderer ? SOFTWARE_FBO_SCALE : QUALITY_TIERS[0].fboScale;
+  let lowBattery = false;
+  let avgFrameMs = 0, hasFrameSample = false;
+  let slowHighStreak = 0, slowEcoStreak = 0, dropStreak = 0, headroomStreak = 0;
+  let lastTierChangeMs = 0;
+  let scrollThrottled = false, scrollTimer = 0;
   let windowFocused = typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : true;
   let resizeTimer = 0, offClearTimer = 0, raf = 0, frameTimer = 0, lastNow = 0, simT = 9.4;
 
@@ -2951,6 +2871,14 @@ export function createAsciiBackground({
 
   const isBlocked = () => destroyed || document.hidden || currentScene === 'off' || contextLost || paused || contentSkipped;
   const clearTimer = (id) => { if (id) window.clearTimeout(id); return 0; };
+  const clearScrollThrottle = () => { scrollTimer = clearTimer(scrollTimer); scrollThrottled = false; };
+  const getTierDef = () => QUALITY_TIERS[qualityTierIdx];
+  const getTargetFps = () => {
+    if (isBlocked() || isStaticOnly()) return 0;
+    if (!windowFocused) return BLURRED_FPS;
+    const tierFps = getTierDef().fps;
+    return scrollThrottled ? Math.min(tierFps, SCROLL_FPS) : tierFps;
+  };
   const cancelCrossfade = () => { fadeActive = false; fadeStartMs = 0; fadeMix = 0; compileHoldingPrev = false; };
   const bindVaoCached = () => { if (!glState.vaoBound && vao) { gl.bindVertexArray(vao); glState.vaoBound = true; } };
   const bindFboCached = (target) => { if (glState.fbo !== target) { gl.bindFramebuffer(gl.FRAMEBUFFER, target); glState.fbo = target; } };
@@ -3041,6 +2969,7 @@ export function createAsciiBackground({
   function initWebGL() {
     if (!gl) return false;
     resetGlState();
+    parallelExt = gl.getExtension('KHR_parallel_shader_compile');
     vao = gl.createVertexArray();
     postEntry = startAsyncProgram(gl, FULLSCREEN_VERT, FRAG_ASCII_POST);
     if (!postEntry || !finalizeProgramSync(gl, postEntry)) return false;
@@ -3086,14 +3015,13 @@ export function createAsciiBackground({
     queueNextPrewarmStep(1500);
   }
 
-  function rebuildFboAndAtlas() {
+  function rebuildFboOnly(force = false) {
     if (!gl || contextLost) return;
-    const small = W < 360;
-    const cellW = small ? 5 : 8, cellH = small ? 8 : 13;
-    cols = Math.max(16, Math.round(W / cellW));
-    rows = Math.max(12, Math.round(H / cellH));
-    fboW = Math.min(960, Math.max(cols, Math.round(W * 0.42)));
-    fboH = Math.min(540, Math.max(rows, Math.round(H * 0.42)));
+    const nextW = Math.min(960, Math.max(cols, Math.round(W * fboScale)));
+    const nextH = Math.min(540, Math.max(rows, Math.round(H * fboScale)));
+    if (!force && fbo && colorTex && metaTex && nextW === fboW && nextH === fboH) return;
+    fboW = nextW;
+    fboH = nextH;
 
     if (colorTex) gl.deleteTexture(colorTex);
     if (metaTex) gl.deleteTexture(metaTex);
@@ -3102,6 +3030,62 @@ export function createAsciiBackground({
     colorTex = createTexture2D(gl, gl.TEXTURE0, gl.LINEAR, fboW, fboH, null);
     metaTex = createTexture2D(gl, gl.TEXTURE1, gl.NEAREST, fboW, fboH, null);
     fbo = createFboAttachments([colorTex, metaTex]);
+    glState.texturesDirty = true;
+    glState.prevTexBound = null;
+  }
+
+  function applyQualityTier(nextIdx, nowMs) {
+    const minAllowed = (softwareRenderer || lowBattery) ? 2 : 0;
+    const clamped = clamp(nextIdx, minAllowed, 2);
+    const nextScale = (clamped === 2 && softwareRenderer) ? SOFTWARE_FBO_SCALE : QUALITY_TIERS[clamped].fboScale;
+    if (clamped === qualityTierIdx && nextScale === fboScale) return;
+    qualityTierIdx = clamped;
+    fboScale = nextScale;
+    lastTierChangeMs = nowMs || performance.now();
+    slowHighStreak = slowEcoStreak = dropStreak = headroomStreak = 0;
+    if (glReady && !contextLost && W > 0 && H > 0) rebuildFboOnly(false);
+  }
+
+  function updatePerformanceGovernor(drawMs, elapsedMs, minIntervalMs, nowMs) {
+    if (scrollThrottled || !windowFocused || fadeActive) return;
+    const cadenceSlip = elapsedMs > 0 ? Math.max(0, elapsedMs - Math.max(minIntervalMs + 38, minIntervalMs * 1.85)) : 0;
+    const sample = Math.min(60, drawMs + cadenceSlip * 0.45);
+    avgFrameMs = hasFrameSample ? (avgFrameMs * 0.78 + sample * 0.22) : Math.min(sample, 24);
+    hasFrameSample = true;
+
+    dropStreak = cadenceSlip > 40 ? dropStreak + 1 : Math.max(0, dropStreak - 1);
+    slowEcoStreak = (avgFrameMs > 18 && sample > 15) ? slowEcoStreak + 1 : Math.max(0, slowEcoStreak - 1);
+    slowHighStreak = (avgFrameMs > 12 && sample > 10) ? slowHighStreak + 1 : Math.max(0, slowHighStreak - 1);
+
+    const sinceChange = lastTierChangeMs ? (nowMs - lastTierChangeMs) : TIER_UP_COOLDOWN_MS;
+    if (qualityTierIdx < 2 && sinceChange >= TIER_DOWN_COOLDOWN_MS) {
+      if (qualityTierIdx === 0 && (slowHighStreak >= 10 || dropStreak >= 6)) {
+        applyQualityTier(1, nowMs);
+        return;
+      }
+      if (qualityTierIdx === 1 && (slowEcoStreak >= 10 || dropStreak >= 8)) {
+        applyQualityTier(2, nowMs);
+        return;
+      }
+    }
+
+    if (qualityTierIdx > 0 && !softwareRenderer && !lowBattery) {
+      const upThreshold = qualityTierIdx === 2 ? 9.0 : 6.0;
+      if (avgFrameMs < upThreshold && cadenceSlip === 0) headroomStreak += 1;
+      else headroomStreak = 0;
+      if (headroomStreak >= 48 && sinceChange >= TIER_UP_COOLDOWN_MS) {
+        applyQualityTier(qualityTierIdx - 1, nowMs);
+      }
+    }
+  }
+
+  function rebuildFboAndAtlas() {
+    if (!gl || contextLost) return;
+    const small = W < 360;
+    const cellW = small ? 5 : 8, cellH = small ? 8 : 13;
+    cols = Math.max(16, Math.round(W / cellW));
+    rows = Math.max(12, Math.round(H / cellH));
+    rebuildFboOnly(true);
 
     const atlasCanvas = buildGlyphAtlasCanvas(cellW, cellH, atlasDpr);
     if (atlasCanvas) {
@@ -3289,16 +3273,31 @@ export function createAsciiBackground({
       }
     }
 
-    const minInterval = 1000 / (windowFocused ? ACTIVE_FPS : BLURRED_FPS);
+    const fpsNow = windowFocused
+      ? (scrollThrottled ? Math.min(getTierDef().fps, SCROLL_FPS) : getTierDef().fps)
+      : BLURRED_FPS;
+    const minInterval = 1000 / fpsNow;
     if (!waitingCompile && !fadeActive && lastNow && (now - lastNow) < (minInterval - 2)) {
       scheduleNextFrame(minInterval - (now - lastNow) - 4);
       return;
     }
 
-    const dt = lastNow ? Math.min(0.14, (now - lastNow) / 1000) : 0;
+    const prevNow = lastNow;
+    const dt = prevNow ? Math.min(0.14, (now - prevNow) / 1000) : 0;
     lastNow = now;
     if (!isStaticOnly() && !waitingCompile) simT += dt;
+    const tDraw0 = performance.now();
     const painted = renderFrame(simT, now);
+    const drawMs = performance.now() - tDraw0;
+    const activeEntry = sceneEntries[currentScene];
+    if (painted && activeEntry && !isStaticOnly()) {
+      activeEntry.paintedFrames = (activeEntry.paintedFrames || 0) + 1;
+      if (activeEntry.paintedFrames <= 2) {
+        lastNow = 0;
+      } else if (!waitingCompile) {
+        updatePerformanceGovernor(drawMs, prevNow ? (now - prevNow) : 0, minInterval, now);
+      }
+    }
     if (isStaticOnly() && painted && !fadeActive) return;
     if (fadeActive && painted) raf = window.requestAnimationFrame(frame);
     else if (waitingCompile) scheduleNextFrame(32);
@@ -3312,6 +3311,7 @@ export function createAsciiBackground({
   }
 
   function stop() {
+    clearScrollThrottle();
     frameTimer = clearTimer(frameTimer);
     if (raf) window.cancelAnimationFrame(raf);
     raf = lastNow = 0;
@@ -3321,14 +3321,38 @@ export function createAsciiBackground({
   const cleanups = [];
   const listen = (obj, ev, fn) => { obj.addEventListener(ev, fn); cleanups.push(() => obj.removeEventListener(ev, fn)); };
 
+  if (typeof navigator !== 'undefined' && typeof navigator.getBattery === 'function') {
+    try {
+      const batPromise = navigator.getBattery();
+      if (batPromise && typeof batPromise.then === 'function') {
+        batPromise.then((bat) => {
+          if (destroyed || !bat) return;
+          const syncBattery = () => {
+            if (destroyed) return;
+            const nextLow = !bat.charging && typeof bat.level === 'number' && bat.level < 0.25;
+            if (nextLow === lowBattery) return;
+            lowBattery = nextLow;
+            if (lowBattery && qualityTierIdx < 2) applyQualityTier(2, performance.now());
+          };
+          syncBattery();
+          if (typeof bat.addEventListener === 'function') {
+            listen(bat, 'chargingchange', syncBattery);
+            listen(bat, 'levelchange', syncBattery);
+          }
+        }).catch(noop);
+      }
+    } catch {}
+  }
+
   listen(canvas, 'webglcontextlost', (e) => {
     e.preventDefault();
     contextLost = true;
     clearPrewarmTimers();
     cancelCrossfade();
+    clearScrollThrottle();
     offClearTimer = clearTimer(offClearTimer);
-    fadePrevTex = fadePrevFbo = dummyPrevTex = null;
-    fadePrevW = fadePrevH = 0;
+    vao = postEntry = colorTex = metaTex = atlasTex = fbo = fadePrevTex = fadePrevFbo = dummyPrevTex = null;
+    fboW = fboH = fadePrevW = fadePrevH = 0;
     resetGlState();
     stop();
   });
@@ -3483,6 +3507,20 @@ export function createAsciiBackground({
       kickCompileScene(name);
       queueNextPrewarmStep(1800);
     },
+    notifyScroll() {
+      if (destroyed || isBlocked() || isStaticOnly()) return;
+      scrollThrottled = true;
+      scrollTimer = clearTimer(scrollTimer);
+      scrollTimer = window.setTimeout(() => {
+        scrollTimer = 0;
+        scrollThrottled = false;
+        if (!isBlocked() && !isStaticOnly()) {
+          frameTimer = clearTimer(frameTimer);
+          lastNow = 0;
+          start();
+        }
+      }, SCROLL_YIELD_MS);
+    },
     refresh() {
       resizeTimer = clearTimer(resizeTimer);
       if (paused || contentSkipped) return;
@@ -3492,18 +3530,23 @@ export function createAsciiBackground({
     },
     getDebugInfo() {
       const renderer = destroyed ? 'none' : (glReady && !contextLost ? 'webgl2' : (fallback?.hasContext ? '2d' : 'none'));
-      const active = !isBlocked() && !isStaticOnly();
       return {
         renderer, scene: currentScene, paused, staticHold, reducedMotion: isReduced(),
         width: W, height: H, cols, rows, parallelCompile: Boolean(parallelExt),
-        targetFps: active ? (windowFocused ? ACTIVE_FPS : BLURRED_FPS) : 0,
-        crossfading: fadeActive, crossfadeDurationMs: SCENE_CROSSFADE_MS
+        targetFps: getTargetFps(),
+        crossfading: fadeActive, crossfadeDurationMs: SCENE_CROSSFADE_MS,
+        fboScale, fboW, fboH,
+        avgFrameMs: Number(avgFrameMs.toFixed(2)),
+        qualityTier: getTierDef().name,
+        softwareRenderer,
+        scrollThrottled
       };
     },
     destroy() {
       if (destroyed) return;
       destroyed = true;
       cancelCrossfade();
+      clearScrollThrottle();
       offClearTimer = clearTimer(offClearTimer);
       resizeTimer = clearTimer(resizeTimer);
       stop();

@@ -57,6 +57,11 @@ export function parseInjectorArgs(argv = process.argv.slice(2)) {
   return result;
 }
 
+export function buildBootConfigScript(config) {
+  const json = JSON.stringify(sanitizeConfig(config));
+  return `window.__agAtelierBootConfig=${json};try{window.__agAtelier?.applyConfig?.(window.__agAtelierBootConfig);}catch{}`;
+}
+
 export async function injectOnce(options = {}) {
   const rootDir = options.rootDir ? path.resolve(options.rootDir) : DEFAULT_ROOT_DIR;
   const config = options.config ? sanitizeConfig(options.config) : await loadConfig(options.configPath);
@@ -140,8 +145,16 @@ export async function startWatchDaemon(options = {}) {
   let currentConfig = await loadConfig(configPath);
   let bundleTemplate = null;
   const renderDaemonBundle = (cfg) => (bundleTemplate ||= createBundleTemplate({ rootDir })).render(cfg);
-  let currentBundle = renderDaemonBundle(currentConfig);
   let lastKnownConfigJson = JSON.stringify(currentConfig);
+  let currentCodeBundle = renderDaemonBundle(currentConfig);
+  let codeBundleConfigJson = lastKnownConfigJson;
+  const getCodeBundle = () => {
+    if (codeBundleConfigJson !== lastKnownConfigJson || !currentCodeBundle) {
+      currentCodeBundle = renderDaemonBundle(currentConfig);
+      codeBundleConfigJson = lastKnownConfigJson;
+    }
+    return currentCodeBundle;
+  };
 
   const managedTargets = new Map();
   const attachErrorCache = new Map();
@@ -159,34 +172,50 @@ export async function startWatchDaemon(options = {}) {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
   };
 
-  async function refreshDocumentScriptOnEntry(entry) {
+  async function syncDocScriptIdsOnEntry(entry) {
+    if (stopping || !entry?.session || entry.session._closed) return;
+    const ids = [entry.codeDocScriptId, entry.configDocScriptId].filter(Boolean);
+    await entry.session.evaluate(`window.__agAtelierDocScriptIds = ${JSON.stringify(ids)};`).catch(() => {});
+  }
+
+  async function refreshCodeDocumentScriptOnEntry(entry, codeSource, { syncIds = true } = {}) {
     if (stopping || !entry?.session) return;
-    const prevId = entry.docScriptId;
-    const res = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', { source: currentBundle });
-    entry.docScriptId = typeof res?.identifier === 'string' ? res.identifier : null;
+    const prevId = entry.codeDocScriptId;
+    const res = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', { source: codeSource });
+    entry.codeDocScriptId = typeof res?.identifier === 'string' ? res.identifier : null;
     if (prevId) {
       await entry.session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: prevId }).catch(() => {});
     }
-    if (entry.docScriptId) {
-      await entry.session.evaluate(`window.__agAtelierDocScriptIds = [${JSON.stringify(entry.docScriptId)}];`).catch(() => {});
+    if (syncIds) await syncDocScriptIdsOnEntry(entry);
+  }
+
+  async function refreshConfigDocumentScriptOnEntry(entry, configSource = buildBootConfigScript(currentConfig), { syncIds = true } = {}) {
+    if (stopping || !entry?.session) return;
+    const prevId = entry.configDocScriptId;
+    const res = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', { source: configSource });
+    entry.configDocScriptId = typeof res?.identifier === 'string' ? res.identifier : null;
+    if (prevId) {
+      await entry.session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: prevId }).catch(() => {});
     }
+    if (syncIds) await syncDocScriptIdsOnEntry(entry);
   }
 
   async function broadcastConfigToTargets(excludeTargetId = null) {
-    const expr = `if (window.__agAtelier && typeof window.__agAtelier.applyConfig === 'function') { window.__agAtelier.applyConfig(${JSON.stringify(currentConfig)}); }`;
+    const configScript = buildBootConfigScript(currentConfig);
     for (const [targetId, entry] of managedTargets.entries()) {
       try {
-        await refreshDocumentScriptOnEntry(entry);
-        if (targetId !== excludeTargetId) await entry.session.evaluate(expr);
+        await refreshConfigDocumentScriptOnEntry(entry, configScript, { syncIds: true });
+        if (targetId !== excludeTargetId) await entry.session.evaluate(configScript);
       } catch {}
     }
   }
 
   async function detachEntry(entry, revertUi) {
     try {
-      if (entry.docScriptId) {
-        const identifier = entry.docScriptId;
-        entry.docScriptId = null;
+      const docIds = [entry.codeDocScriptId, entry.configDocScriptId].filter(Boolean);
+      entry.codeDocScriptId = null;
+      entry.configDocScriptId = null;
+      for (const identifier of docIds) {
         await entry.session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
       }
       await entry.session.send('Runtime.removeBinding', { name: ATELIER_BINDING_NAME }).catch(() => {});
@@ -212,12 +241,16 @@ export async function startWatchDaemon(options = {}) {
     bundleTemplate = null;
     currentConfig = await loadConfig(configPath);
     lastKnownConfigJson = JSON.stringify(currentConfig);
-    currentBundle = renderDaemonBundle(currentConfig);
+    currentCodeBundle = renderDaemonBundle(currentConfig);
+    codeBundleConfigJson = lastKnownConfigJson;
+    const configScript = buildBootConfigScript(currentConfig);
     let reinjected = 0;
     for (const entry of managedTargets.values()) {
       try {
-        await refreshDocumentScriptOnEntry(entry);
-        await entry.session.evaluate(currentBundle);
+        await refreshCodeDocumentScriptOnEntry(entry, currentCodeBundle, { syncIds: false });
+        await refreshConfigDocumentScriptOnEntry(entry, configScript, { syncIds: false });
+        await entry.session.evaluate(currentCodeBundle);
+        await syncDocScriptIdsOnEntry(entry);
         reinjected += 1;
       } catch {}
     }
@@ -297,7 +330,6 @@ export async function startWatchDaemon(options = {}) {
     pendingExcludeTargetId = null;
     currentConfig = await updateConfig(patch, configPath);
     lastKnownConfigJson = JSON.stringify(currentConfig);
-    currentBundle = renderDaemonBundle(currentConfig);
     await broadcastConfigToTargets(excludeId);
   }
 
@@ -334,7 +366,10 @@ export async function startWatchDaemon(options = {}) {
   async function attachTarget(target, endpointPort = null) {
     if (stopping || managedTargets.has(target.id)) return;
     const session = await connectToPageTarget(target, { timeoutMs: 4000 });
-    const entry = { target, port: endpointPort, session, mainFrameId: null, contexts: new Map(), docScriptId: null, reinjecting: false };
+    const entry = {
+      target, port: endpointPort, session, mainFrameId: null, contexts: new Map(),
+      codeDocScriptId: null, configDocScriptId: null, reinjecting: false
+    };
     managedTargets.set(target.id, entry);
 
     session.on('close', () => managedTargets.delete(target.id));
@@ -362,9 +397,14 @@ export async function startWatchDaemon(options = {}) {
       (async () => {
         const mounted = await entry.session.evaluate('Boolean(window.__agAtelier)', { timeoutMs: 2500 }).catch(() => true);
         if (!mounted && !stopping && !entry.session._closed) {
-          await refreshDocumentScriptOnEntry(entry);
-          await entry.session.evaluate(currentBundle);
+          const codeBundle = getCodeBundle();
+          await refreshCodeDocumentScriptOnEntry(entry, codeBundle, { syncIds: false });
+          await refreshConfigDocumentScriptOnEntry(entry, buildBootConfigScript(currentConfig), { syncIds: false });
+          await entry.session.evaluate(codeBundle);
+          await syncDocScriptIdsOnEntry(entry);
           log(`Re-attached Atelier runtime after page reload on "${target.title || target.id}"`);
+        } else if (mounted && !stopping && !entry.session._closed) {
+          await syncDocScriptIdsOnEntry(entry);
         }
       })().catch(() => {}).finally(() => { entry.reinjecting = false; });
     });
@@ -381,8 +421,11 @@ export async function startWatchDaemon(options = {}) {
       }
       await session.send('Runtime.enable');
       await session.send('Runtime.addBinding', { name: ATELIER_BINDING_NAME });
-      await refreshDocumentScriptOnEntry(entry);
-      await session.evaluate(currentBundle);
+      const codeBundle = getCodeBundle();
+      await refreshCodeDocumentScriptOnEntry(entry, codeBundle, { syncIds: false });
+      await refreshConfigDocumentScriptOnEntry(entry, buildBootConfigScript(currentConfig), { syncIds: false });
+      await session.evaluate(codeBundle);
+      await syncDocScriptIdsOnEntry(entry);
       attachErrorCache.delete(target.id);
       log(`Attached Atelier runtime to target "${target.title || target.id}"`);
     } catch (err) {
@@ -430,7 +473,6 @@ export async function startWatchDaemon(options = {}) {
       if (diskJson !== lastKnownConfigJson) {
         currentConfig = diskConfig;
         lastKnownConfigJson = diskJson;
-        currentBundle = renderDaemonBundle(currentConfig);
         await broadcastConfigToTargets(null);
       }
 

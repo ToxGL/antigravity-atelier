@@ -15,6 +15,7 @@
     "inject": "node src/runtime/injector.mjs",
     "watch": "node src/runtime/injector.mjs --watch",
     "doctor": "node src/cli/install.mjs --doctor",
+    "verify:gpu": "node scripts/verify-gpu.mjs",
     "remove": "node src/cli/remove.mjs",
     "test": "node --test test/*.test.mjs"
   }

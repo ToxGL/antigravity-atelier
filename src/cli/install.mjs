@@ -46,6 +46,14 @@ import {
 const DEFAULT_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DEPLOY_ENTRIES = Object.freeze(['package.json', 'src', 'assets']);
 const EMPTY_CDP = { active: false, port: null, windowCount: 0, windows: [] };
+export const CRITICAL_HOST_SELECTORS = Object.freeze([
+  'shell',
+  'mainContentBody',
+  'conversationView',
+  'composerBox',
+  'composerFooter',
+  'modelSelectorTrigger'
+]);
 const asObject = (v) => (v && typeof v === 'object' ? v : null);
 
 async function writePosixExecutable(filePath, content) {
@@ -151,6 +159,88 @@ const formatBytes = (bytes) => {
   return v < 1024 ? `${v} B` : v < 1048576 ? `${(v / 1024).toFixed(1)} KB` : `${(v / 1048576).toFixed(2)} MB`;
 };
 
+function analyzeGpuHealth(webgl, fallbackScene = null) {
+  const w = asObject(webgl);
+  const scene = w?.scene || fallbackScene || 'unknown';
+  const renderer = typeof w?.renderer === 'string' && w.renderer ? w.renderer : 'none';
+  const hasGrid = Number.isFinite(w?.cols) && Number.isFinite(w?.rows) && w.cols > 0 && w.rows > 0;
+  const cols = hasGrid ? w.cols : null;
+  const rows = hasGrid ? w.rows : null;
+  const targetFps = Number.isFinite(w?.targetFps) ? w.targetFps : null;
+  const hasFbo = Number.isFinite(w?.fboW) && Number.isFinite(w?.fboH) && w.fboW > 0 && w.fboH > 0;
+  const fboW = hasFbo ? w.fboW : null;
+  const fboH = hasFbo ? w.fboH : null;
+  const fboScale = Number.isFinite(w?.fboScale) ? w.fboScale : null;
+  const avgFrameMs = Number.isFinite(w?.avgFrameMs) ? w.avgFrameMs : null;
+  const qualityTier = w?.qualityTier !== undefined && w?.qualityTier !== null && w?.qualityTier !== '' ? String(w.qualityTier) : null;
+  const softwareRenderer = typeof w?.softwareRenderer === 'boolean' ? w.softwareRenderer : null;
+
+  const warnings = [];
+  if (renderer !== 'webgl2') warnings.push(`renderer is "${renderer}" (expected webgl2)`);
+  if (softwareRenderer === true) warnings.push('software renderer active');
+  if (avgFrameMs !== null && avgFrameMs > 16) warnings.push(`avgFrameMs ${avgFrameMs.toFixed(1)} ms (>16 ms)`);
+
+  return {
+    ok: warnings.length === 0,
+    renderer,
+    scene,
+    paused: Boolean(w?.paused),
+    staticHold: Boolean(w?.staticHold),
+    cols,
+    rows,
+    grid: hasGrid ? `${cols}x${rows}` : null,
+    targetFps,
+    fboW,
+    fboH,
+    fbo: hasFbo ? `${fboW}x${fboH}` : null,
+    fboScale,
+    avgFrameMs,
+    qualityTier,
+    softwareRenderer,
+    warnings
+  };
+}
+
+function formatGpuSummary(gpu) {
+  if (!gpu) return 'n/a';
+  const parts = [
+    `renderer ${gpu.renderer}${gpu.paused ? ' (paused)' : ''}${gpu.staticHold ? ' (static-hold)' : ''}`,
+    `scene ${gpu.scene}`
+  ];
+  if (gpu.grid) parts.push(`grid ${gpu.grid}`);
+  if (gpu.targetFps !== null) parts.push(`targetFps ${gpu.targetFps}`);
+  if (gpu.fbo) parts.push(`fbo ${gpu.fbo}${gpu.fboScale !== null ? ` (${gpu.fboScale.toFixed(2)}x)` : ''}`);
+  else if (gpu.fboScale !== null) parts.push(`fboScale ${gpu.fboScale.toFixed(2)}`);
+  if (gpu.avgFrameMs !== null) parts.push(`avgFrameMs ${gpu.avgFrameMs.toFixed(2)}ms`);
+  if (gpu.qualityTier !== null) parts.push(`tier ${gpu.qualityTier}`);
+  if (gpu.softwareRenderer !== null) parts.push(`softwareRenderer=${gpu.softwareRenderer}`);
+  return parts.join(' · ');
+}
+
+function analyzeSelectorHealth(selectorCounts, matchedSelectors, missedSelectors) {
+  const totalCount = matchedSelectors.length + missedSelectors.length;
+  const activeCritical = [];
+  const missingCritical = [];
+  if (selectorCounts) {
+    for (const key of CRITICAL_HOST_SELECTORS) {
+      if (!Object.hasOwn(selectorCounts, key)) continue;
+      const val = selectorCounts[key];
+      const count = typeof val === 'number' ? val : typeof val?.count === 'number' ? val.count : val ? 1 : 0;
+      (count > 0 ? activeCritical : missingCritical).push(key);
+    }
+  }
+  const missedOptional = missedSelectors.filter((key) => !missingCritical.includes(key));
+  return {
+    available: totalCount > 0,
+    matchedCount: matchedSelectors.length,
+    totalCount,
+    activeCritical,
+    missingCritical,
+    missedOptional,
+    ok: totalCount > 0 && missingCritical.length === 0
+  };
+}
+
 function summarizeLiveDiagnose(raw) {
   const matchedSelectors = [];
   const missedSelectors = [];
@@ -164,16 +254,19 @@ function summarizeLiveDiagnose(raw) {
   const webgl = asObject(raw?.webgl);
   const sound = asObject(raw?.sound);
   const config = asObject(raw?.config);
+  const scene = raw?.scene || config?.asciiScene || null;
   const soundProfile = sound?.profile || config?.soundProfile || null;
   const soundEnabled = typeof config?.soundEffects === 'boolean'
     ? config.soundEffects : typeof sound?.enabled === 'boolean' ? sound.enabled : null;
+  const gpuHealth = analyzeGpuHealth(webgl, scene);
+  const selectorHealth = analyzeSelectorHealth(selectorCounts, matchedSelectors, missedSelectors);
   return {
     version: raw?.version || null, platform: raw?.platform || null,
-    scene: raw?.scene || config?.asciiScene || null,
+    scene,
     soundMode: soundEnabled === false ? 'off' : soundProfile || 'full',
     soundProfile,
     zenHidden: Boolean(raw?.zenHidden), agentBusy: Boolean(raw?.agentBusy), awaitingApproval: Boolean(raw?.awaitingApproval),
-    matchedSelectors, missedSelectors, selectorCounts, webgl, sound, config
+    matchedSelectors, missedSelectors, selectorCounts, webgl, sound, config, gpuHealth, selectorHealth
   };
 }
 
@@ -304,16 +397,53 @@ export async function runDoctorDiagnostics(options = {}) {
       } else {
         const p = attached[0];
         const totalSel = p.matchedSelectors.length + p.missedSelectors.length;
-        const selPart = totalSel > 0 ? `selectors ${p.matchedSelectors.length}/${totalSel}` : 'selectors n/a';
+        const selPart = totalSel > 0 ? `${p.matchedSelectors.length}/${totalSel} selectors active` : 'selectors n/a';
         const webglPart = p.webgl ? `renderer ${p.webgl.renderer || 'unknown'}${p.webgl.paused ? ' (paused)' : ''}` : 'renderer n/a';
         const soundPart = p.sound ? `sound ${p.soundMode} (${p.sound.decodedCount ?? 0} decoded)` : `sound ${p.soundMode || 'n/a'}`;
-        const warn = p.missedSelectors.includes('shell') || (p.scene !== 'off' && p.webgl?.renderer === 'none');
+        const gpuWarnings = [...new Set(attached.flatMap((w) => w.gpuHealth?.warnings || []))];
+        const missingCriticalAll = [...new Set(attached.flatMap((w) => w.selectorHealth?.missingCritical || []))];
+        const runtimeWarn = gpuWarnings.length > 0 || missingCriticalAll.length > 0 || !p.selectorHealth?.available;
         addCheck(
-          'runtime', 'Live runtime', warn ? 'warn' : 'ok',
+          'runtime', 'Live runtime', runtimeWarn ? 'warn' : 'ok',
           `${attached.length}/${probe.targets.length} attached · scene ${p.scene || 'unknown'} · ${soundPart} · ${webglPart} · ${selPart}`,
-          totalSel === 0 ? 'Re-inject or reload window to enable full selector & WebGL2 diagnostics'
-            : p.missedSelectors.length > 0 ? `Missed selectors: ${p.missedSelectors.join(', ')}` : 'All tracked host selectors matched'
+          !p.selectorHealth?.available
+            ? 'Re-inject or reload window to enable full selector & WebGL2 diagnostics'
+            : missingCriticalAll.length > 0
+              ? `Missing critical selectors (0 matches): ${missingCriticalAll.join(', ')}`
+              : gpuWarnings.length > 0
+                ? `GPU warnings: ${gpuWarnings.join('; ')}`
+                : p.missedSelectors.length > 0
+                  ? `Inactive optional selectors: ${p.missedSelectors.join(', ')}`
+                  : 'All tracked host selectors matched'
         );
+
+        const gpuDetailParts = [];
+        if (gpuWarnings.length > 0) gpuDetailParts.push(`Warning: ${gpuWarnings.join('; ')}`);
+        if (Number.isFinite(p.webgl?.width) && Number.isFinite(p.webgl?.height) && p.webgl.width > 0 && p.webgl.height > 0) {
+          gpuDetailParts.push(`viewport ${p.webgl.width}x${p.webgl.height}`);
+        }
+        if (typeof p.webgl?.parallelCompile === 'boolean') gpuDetailParts.push(`parallelCompile=${p.webgl.parallelCompile}`);
+        addCheck(
+          'gpu', 'GPU / WebGL2', gpuWarnings.length > 0 ? 'warn' : 'ok',
+          formatGpuSummary(p.gpuHealth),
+          gpuDetailParts.join(' · ')
+        );
+
+        const selHealth = p.selectorHealth;
+        const criticalTotal = selHealth.activeCritical.length + selHealth.missingCritical.length;
+        const selSummary = !selHealth.available
+          ? 'Selector telemetry unavailable'
+          : missingCriticalAll.length > 0
+            ? `${selHealth.matchedCount}/${selHealth.totalCount} selectors active · missing critical: ${missingCriticalAll.join(', ')}`
+            : `${selHealth.matchedCount}/${selHealth.totalCount} selectors active (${selHealth.activeCritical.length}/${criticalTotal} critical matched)`;
+        const selDetail = !selHealth.available
+          ? 'Re-inject or reload window to enable host DOM selector telemetry'
+          : missingCriticalAll.length > 0
+            ? `Critical host selectors returned 0 (${missingCriticalAll.join(', ')}) — Antigravity DOM may have changed`
+            : selHealth.missedOptional.length > 0
+              ? `Inactive optional/transient selectors: ${selHealth.missedOptional.join(', ')}`
+              : 'All tracked host selectors matched';
+        addCheck('selectors', 'Host DOM selectors', !selHealth.available || missingCriticalAll.length > 0 ? 'warn' : 'ok', selSummary, selDetail);
       }
     } else {
       addCheck('cdp', 'Loopback CDP', baseStatus.pluginInstalled ? 'warn' : 'info', 'Not connected', cdp.error || 'Waiting for Antigravity with --remote-debugging-port=0');
@@ -518,9 +648,14 @@ function printHumanDoctor(rep) {
       const title = win.title || win.id || 'Antigravity';
       if (!win.attached) { lines.push(`    - ${title}: not attached${win.error ? ` (${win.error})` : ''}`); continue; }
       const totalSel = win.matchedSelectors.length + win.missedSelectors.length;
-      const webglLabel = win.webgl ? `${win.webgl.renderer || 'unknown'}${win.webgl.paused ? ' paused' : ''}` : 'n/a';
-      lines.push(`    - ${title}: scene=${win.scene || 'n/a'} sound=${win.soundMode || 'n/a'} (decoded=${win.sound?.decodedCount ?? 0}) webgl=${webglLabel} selectors=${totalSel > 0 ? `${win.matchedSelectors.length}/${totalSel}` : 'n/a'}`);
-      if (win.missedSelectors.length > 0) lines.push(`      missed: ${win.missedSelectors.join(', ')}`);
+      const gpu = win.gpuHealth || analyzeGpuHealth(win.webgl, win.scene);
+      const sel = win.selectorHealth || analyzeSelectorHealth(win.selectorCounts, win.matchedSelectors, win.missedSelectors);
+      lines.push(`    - ${title}: scene=${win.scene || 'n/a'} sound=${win.soundMode || 'n/a'} (decoded=${win.sound?.decodedCount ?? 0})`);
+      lines.push(`      gpu:       ${formatGpuSummary(gpu)}`);
+      if (gpu.warnings.length > 0) lines.push(`      [WARN]     GPU: ${gpu.warnings.join('; ')}`);
+      lines.push(`      selectors: ${totalSel > 0 ? `${sel.matchedCount}/${sel.totalCount} selectors active` : 'n/a'}`);
+      if (sel.missingCritical.length > 0) lines.push(`      [WARN]     Missing critical selectors (0 matches): ${sel.missingCritical.join(', ')}`);
+      if (sel.missedOptional.length > 0) lines.push(`      optional:  inactive (${sel.missedOptional.join(', ')})`);
     }
   }
   lines.push('', rep.ok ? (rep.healthy ? '  Summary: All diagnostic checks passed.' : '  Summary: Diagnostics completed with warnings (read-only).') : '  Summary: One or more diagnostic checks failed (read-only).');
